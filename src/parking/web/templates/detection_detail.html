@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Detection #{{ detection.id }} - Parking Monitor{% endblock %}
+
+{% block content %}
+<div class="detail-nav">
+    {% if next_id %}<a href="/detections/{{ next_id }}">&laquo; Newer</a>{% endif %}
+    <a href="/detections">Back to list</a>
+    {% if prev_id %}<a href="/detections/{{ prev_id }}">Older &raquo;</a>{% endif %}
+</div>
+
+<h1>Detection #{{ detection.id }}</h1>
+
+<div class="detail-layout">
+    <div class="detail-images">
+        <div class="image-panel">
+            <h3>Full Frame</h3>
+            <img src="/api/detections/{{ detection.id }}/frame" alt="Frame"
+                 onerror="this.src='/static/img/placeholder.svg'">
+        </div>
+        <div class="image-panel">
+            <h3>Crop</h3>
+            <img src="/api/detections/{{ detection.id }}/crop" alt="Crop"
+                 onerror="this.src='/static/img/placeholder.svg'">
+        </div>
+    </div>
+
+    <div class="detail-sidebar">
+        <table class="meta-table">
+            <tr><th>Timestamp</th><td>{{ detection.timestamp }}</td></tr>
+            <tr><th>Class</th><td>{{ detection.classifier_class or 'N/A' }}</td></tr>
+            <tr><th>Confidence</th><td>{{ '%.1f' | format((detection.classifier_confidence or 0) * 100) }}%</td></tr>
+            <tr><th>YOLO Conf</th><td>{{ '%.1f' | format((detection.yolo_confidence or 0) * 100) }}%</td></tr>
+            <tr><th>Frames</th><td>{{ detection.num_confirming_frames or 'N/A' }}</td></tr>
+            <tr><th>Day</th><td>{{ detection.day_of_week }}</td></tr>
+            <tr><th>Time</th><td>{{ '%02d' | format(detection.hour or 0) }}:{{ '%02d' | format(detection.minute or 0) }}</td></tr>
+        </table>
+
+        <div class="label-controls" id="label-controls" data-id="{{ detection.id }}">
+            <h3>Label</h3>
+            <div class="label-buttons">
+                <button class="btn btn-tp {% if detection.label == 'tp' %}active{% endif %}"
+                        hx-patch="/api/detections/{{ detection.id }}"
+                        hx-vals='{"label": "tp"}'
+                        hx-headers='{"Content-Type": "application/json"}'
+                        hx-swap="none"
+                        onclick="setLabel(this, 'tp')">
+                    TP (t)
+                </button>
+                <button class="btn btn-fp {% if detection.label == 'fp' %}active{% endif %}"
+                        hx-patch="/api/detections/{{ detection.id }}"
+                        hx-vals='{"label": "fp"}'
+                        hx-headers='{"Content-Type": "application/json"}'
+                        hx-swap="none"
+                        onclick="setLabel(this, 'fp')">
+                    FP (f)
+                </button>
+                <button class="btn btn-uncertain {% if detection.label == 'uncertain' %}active{% endif %}"
+                        hx-patch="/api/detections/{{ detection.id }}"
+                        hx-vals='{"label": "uncertain"}'
+                        hx-headers='{"Content-Type": "application/json"}'
+                        hx-swap="none"
+                        onclick="setLabel(this, 'uncertain')">
+                    Uncertain (u)
+                </button>
+            </div>
+            <p class="help-text">Keyboard: t=TP, f=FP, u=Uncertain, j=Next, k=Prev</p>
+        </div>
+    </div>
+</div>
+{% endblock %}

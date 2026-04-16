@@ -1,0 +1,37 @@
+# Core
+opencv-python
+numpy
+
+# Detection & Classification
+ultralytics
+torch
+torchvision
+timm
+onnxruntime
+
+# Preprocessing
+imagehash
+Pillow
+
+# Analysis
+pandas
+matplotlib
+seaborn
+scipy
+
+# Web UI
+fastapi
+uvicorn[standard]
+jinja2
+python-multipart
+aiofiles
+psutil
+
+# Notifications
+requests
+
+# Testing
+pytest
+pytest-cov
+pytest-asyncio
+httpx

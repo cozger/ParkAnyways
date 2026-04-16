@@ -1,0 +1,24 @@
+[Unit]
+Description=Parking Lot 24/7 Recorder
+After=network.target
+
+[Service]
+Type=simple
+User=parking
+WorkingDirectory=/opt/parking
+ExecStart=/opt/parking/scripts/record.sh
+Restart=always
+RestartSec=10
+
+# Logging
+StandardOutput=append:/opt/parking/data/logs/recorder.log
+StandardError=append:/opt/parking/data/logs/recorder.log
+
+# Keep running even if user logs out
+KillMode=process
+
+# Webcam access
+SupplementaryGroups=video
+
+[Install]
+WantedBy=multi-user.target

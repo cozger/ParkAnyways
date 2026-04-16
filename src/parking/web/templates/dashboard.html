@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Dashboard - Parking Monitor{% endblock %}
+
+{% block content %}
+<h1>Dashboard</h1>
+
+<div class="status-grid" id="status-container">
+    <div class="status-card" id="recorder-status">
+        <h3>Recorder</h3>
+        <span class="status-badge unknown">Loading...</span>
+    </div>
+    <div class="status-card" id="detector-status">
+        <h3>Detector</h3>
+        <span class="status-badge unknown">Loading...</span>
+    </div>
+    <div class="status-card" id="analyzer-status">
+        <h3>Analyzer</h3>
+        <span class="status-badge unknown">Loading...</span>
+    </div>
+</div>
+
+<div class="stats-row" id="db-stats">
+    <div class="stat-card">
+        <div class="stat-value" id="total-detections">--</div>
+        <div class="stat-label">Total Detections</div>
+    </div>
+    <div class="stat-card">
+        <div class="stat-value" id="unlabeled-count">--</div>
+        <div class="stat-label">Unlabeled</div>
+    </div>
+    <div class="stat-card">
+        <div class="stat-value" id="disk-free">--</div>
+        <div class="stat-label">Disk Free (GB)</div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Training Data - Parking Monitor{% endblock %}
+
+{% block content %}
+<h1>Training Data</h1>
+
+<div class="stats-row">
+    <div class="stat-card">
+        <div class="stat-value">{{ total }}</div>
+        <div class="stat-label">Total Crops</div>
+    </div>
+    <div class="stat-card">
+        <div class="stat-value">{{ total - unlabeled }}</div>
+        <div class="stat-label">Labeled</div>
+    </div>
+    <div class="stat-card">
+        <div class="stat-value">{{ unlabeled }}</div>
+        <div class="stat-label">Unlabeled</div>
+    </div>
+</div>
+
+<h2>Class Distribution</h2>
+<table class="meta-table">
+    {% for cls, count in distribution.items() %}
+    <tr><th>{{ cls }}</th><td>{{ count }}</td></tr>
+    {% endfor %}
+</table>
+
+<h2>Download</h2>
+<div class="download-buttons">
+    <a href="/api/training/download" class="btn btn-primary">Download All</a>
+    <a href="/api/training/download?label=tp" class="btn btn-tp">Download TP Only</a>
+    <a href="/api/training/download?classifier_class=parking_enforcement" class="btn btn-primary">Download Enforcement</a>
+</div>
+{% endblock %}

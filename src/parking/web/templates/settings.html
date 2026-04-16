@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Settings - Parking Monitor{% endblock %}
+
+{% block content %}
+<h1>Settings</h1>
+
+<form id="settings-form" class="settings-form">
+    <div class="form-group">
+        <label for="conf-threshold">Classifier Confidence Threshold</label>
+        <input type="number" id="conf-threshold" step="0.05" min="0" max="1" value="0.5">
+    </div>
+    <div class="form-group">
+        <label for="cooldown">Alert Cooldown (seconds)</label>
+        <input type="number" id="cooldown" step="10" min="0" value="60">
+    </div>
+    <div class="form-group">
+        <label>Pushover Notifications</label>
+        <span id="pushover-status">Checking...</span>
+    </div>
+    <button type="submit" class="btn btn-primary">Save</button>
+    <span id="save-status"></span>
+</form>
+
+<script>
+async function loadSettings() {
+    const resp = await fetch('/api/settings');
+    const s = await resp.json();
+    document.getElementById('conf-threshold').value = s.classifier_confidence_threshold;
+    document.getElementById('cooldown').value = s.alert_cooldown_seconds;
+    document.getElementById('pushover-status').textContent = s.pushover_configured ? 'Configured' : 'Not configured';
+}
+
+document.getElementById('settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const resp = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+            classifier_confidence_threshold: parseFloat(document.getElementById('conf-threshold').value),
+            alert_cooldown_seconds: parseFloat(document.getElementById('cooldown').value),
+        })
+    });
+    document.getElementById('save-status').textContent = resp.ok ? 'Saved' : 'Error';
+    setTimeout(() => document.getElementById('save-status').textContent = '', 2000);
+});
+
+loadSettings();
+</script>
+{% endblock %}

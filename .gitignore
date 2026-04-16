@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Data (large files, generated)
+data/
+runs/
+
+# Test artifacts
+test_output/
+tests/fixtures/images/
+tests/fixtures/synthetic/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Model weights (download separately)
+*.pt
+*.onnx
+
+# IDE / tool config
+.vscode/
+.idea/
+.claude/
+
+# OS
+Thumbs.db
+.DS_Store
