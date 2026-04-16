@@ -1,0 +1,15 @@
+[project]
+name = "parking"
+version = "0.1.0"
+description = "Parking enforcement vehicle detection system"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "integration: requires live webcam or internet (deselect with -m 'not integration')",
+    "slow: takes >10 seconds (deselect with -m 'not slow')",
+]
+addopts = "-v --tb=short"
+filterwarnings = ["ignore::DeprecationWarning"]

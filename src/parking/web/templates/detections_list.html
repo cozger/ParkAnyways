@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Detections - Parking Monitor{% endblock %}
+
+{% block content %}
+<h1>Detections <small>({{ total }} total)</small></h1>
+
+<div class="filters">
+    <a href="/detections" class="filter-btn {% if not label_filter %}active{% endif %}">All</a>
+    <a href="/detections?label=unlabeled" class="filter-btn {% if label_filter == 'unlabeled' %}active{% endif %}">Unlabeled</a>
+    <a href="/detections?label=tp" class="filter-btn {% if label_filter == 'tp' %}active{% endif %}">TP</a>
+    <a href="/detections?label=fp" class="filter-btn {% if label_filter == 'fp' %}active{% endif %}">FP</a>
+    <a href="/detections?classifier_class=parking_enforcement" class="filter-btn {% if class_filter == 'parking_enforcement' %}active{% endif %}">Enforcement</a>
+</div>
+
+<div class="detection-grid">
+    {% for det in detections %}
+    <div class="detection-card">
+        <a href="/detections/{{ det.id }}">
+            <img src="/api/detections/{{ det.id }}/crop" alt="Detection {{ det.id }}"
+                 onerror="this.src='/static/img/placeholder.svg'" loading="lazy">
+        </a>
+        <div class="detection-meta">
+            <span class="timestamp">{{ det.timestamp[:16] }}</span>
+            <span class="confidence">{{ '%.0f' | format((det.classifier_confidence or 0) * 100) }}%</span>
+            {% if det.label %}
+            <span class="label-badge label-{{ det.label }}">{{ det.label }}</span>
+            {% else %}
+            <span class="label-badge label-none">unlabeled</span>
+            {% endif %}
+            {% if det.classifier_class %}
+            <span class="class-badge">{{ det.classifier_class }}</span>
+            {% endif %}
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+{% if total > 0 %}
+<div class="pagination">
+    {% if page > 1 %}
+    <a href="/detections?page={{ page - 1 }}{% if label_filter %}&label={{ label_filter }}{% endif %}">&laquo; Prev</a>
+    {% endif %}
+    <span>Page {{ page }} of {{ total_pages }}</span>
+    {% if page < total_pages %}
+    <a href="/detections?page={{ page + 1 }}{% if label_filter %}&label={{ label_filter }}{% endif %}">Next &raquo;</a>
+    {% endif %}
+</div>
+{% endif %}
+{% endblock %}

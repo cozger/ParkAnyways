@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Analysis - Parking Monitor{% endblock %}
+{% block head %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+{% endblock %}
+
+{% block content %}
+<h1>Schedule Analysis</h1>
+
+<div class="chart-grid">
+    <div class="chart-panel">
+        <h3>Detection Frequency by Hour</h3>
+        <canvas id="histogram-chart"></canvas>
+    </div>
+    <div class="chart-panel">
+        <h3>Detection Timeline</h3>
+        <canvas id="timeline-chart"></canvas>
+    </div>
+</div>
+
+<div class="stats-panel" id="analysis-stats">
+    <h3>Summary</h3>
+    <div id="stats-content">Loading...</div>
+</div>
+
+<script>
+async function loadAnalysis() {
+    const resp = await fetch('/api/analysis/data');
+    const data = await resp.json();
+
+    // Histogram
+    const histCtx = document.getElementById('histogram-chart').getContext('2d');
+    new Chart(histCtx, {
+        type: 'bar',
+        data: {
+            labels: Object.keys(data.histogram).map(h => h + ':00'),
+            datasets: [{
+                label: 'Detections',
+                data: Object.values(data.histogram),
+                backgroundColor: 'rgba(54, 162, 235, 0.7)',
+            }]
+        },
+        options: { responsive: true, plugins: { legend: { display: false } } }
+    });
+
+    // Timeline
+    const timeCtx = document.getElementById('timeline-chart').getContext('2d');
+    new Chart(timeCtx, {
+        type: 'scatter',
+        data: {
+            datasets: [{
+                label: 'Detections',
+                data: data.timeline.map(d => ({ x: d.date, y: d.hour })),
+                backgroundColor: 'rgba(220, 53, 69, 0.6)',
+                pointRadius: 4,
+            }]
+        },
+        options: {
+            responsive: true,
+            scales: {
+                y: { min: 0, max: 24, title: { display: true, text: 'Hour' } },
+                x: { type: 'category', title: { display: true, text: 'Date' } }
+            }
+        }
+    });
+
+    // Stats
+    const stats = data.stats;
+    let html = `<p>Total: ${stats.total} detections</p>`;
+    if (stats.avg_gap_minutes) {
+        html += `<p>Avg gap: ${stats.avg_gap_minutes.toFixed(0)} minutes</p>`;
+    }
+    if (stats.most_common_hours && stats.most_common_hours.length) {
+        html += '<p>Peak hours: ' + stats.most_common_hours.map(
+            ([h, c]) => `${String(h).padStart(2,'0')}:00 (${c})`
+        ).join(', ') + '</p>';
+    }
+    document.getElementById('stats-content').innerHTML = html;
+}
+loadAnalysis();
+</script>
+{% endblock %}

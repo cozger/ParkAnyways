@@ -1,0 +1,24 @@
+[Unit]
+Description=Parking Lot 24/7 Recorder
+After=network.target
+
+[Service]
+Type=simple
+User=can
+WorkingDirectory=/home/can/parking
+ExecStart=/home/can/parking/.venv/bin/python -m parking.recorder --brightness 0 --gain 0 --backlight-compensation 1
+Restart=always
+RestartSec=10
+
+# Logging
+StandardOutput=append:/home/can/parking/data/logs/recorder.log
+StandardError=append:/home/can/parking/data/logs/recorder.log
+
+# Keep running even if user logs out
+KillMode=process
+
+# Webcam access
+SupplementaryGroups=video
+
+[Install]
+WantedBy=multi-user.target
