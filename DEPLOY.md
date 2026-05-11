@@ -9,6 +9,29 @@ The system runs three services:
 - **Detector** — runs YOLO + classifier on live frames, logs enforcement detections
 - **Web UI** — dashboard and detection review, accessible from your working PC over LAN
 
+### Current production install
+
+The live deployment on `bullpen` (UCSD parking lot recorder, hostname
+`can-HP-EliteDesk-800-G3-SFF`) runs from the operator's home directory, not
+`/opt/`. Effective layout:
+
+| Component | Path |
+| --- | --- |
+| Project root | `/home/can/parking/` |
+| Python venv | `/home/can/parking/.venv/` |
+| Data root | `/home/can/parking/data/` |
+| Recordings | `/home/can/parking/data/recordings/` |
+| Review crops | `/home/can/parking/data/review/{crops,frames}/` |
+| Logs | `/home/can/parking/data/logs/` |
+| Status (heartbeats) | `/home/can/parking/data/status/` |
+| Service user | `can` (NOT a dedicated `parking` system user) |
+| Systemd unit | `/etc/systemd/system/parking-recorder.service` |
+
+The "system-user / `/opt/parking`" pattern below in §2–§3 is the *original*
+clean-install template. If you're touching the live recorder, use the
+`/home/can/parking/` paths instead, or use the `find -path` paths shown in
+§13 ("Pulling data to the workstation").
+
 ---
 
 ## Prerequisites
@@ -119,6 +142,40 @@ ls -la data/recordings/
 sudo cp /opt/parking/scripts/parking-recorder.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
+
+**Production unit file actually deployed on bullpen** (for reference — keep this in sync if you re-deploy):
+
+```ini
+[Unit]
+Description=Parking Lot 24/7 Recorder
+After=network.target
+
+[Service]
+Type=simple
+User=can
+WorkingDirectory=/home/can/parking
+ExecStart=/home/can/parking/.venv/bin/python -m parking.recorder \
+    --brightness 10 --gain 50 --backlight-compensation 2
+Restart=always
+RestartSec=10
+
+# Logging
+StandardOutput=append:/home/can/parking/data/logs/recorder.log
+StandardError=append:/home/can/parking/data/logs/recorder.log
+
+# Keep running even if user logs out
+KillMode=process
+
+# Webcam access
+SupplementaryGroups=video
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The `--brightness 10 --gain 50 --backlight-compensation 2` args are tuned for
+the current camera position and overhead lighting — adjust if the lens is
+moved or the lot lighting changes.
 
 ### Start the recorder
 
@@ -393,6 +450,12 @@ sudo systemctl restart parking-detector
 | 1   | 1080p     | ~4 GB         | ~28 GB |
 | 2   | 1080p     | ~8 GB         | ~56 GB |
 
+**Observed on bullpen (2026-05-05):** ~10 GB/day across 60 fifteen-minute
+segments, ~150–200 MB per segment. Whole-disk total has reached **73 GB across
+420 AVIs** (≈3 weeks of footage). The original "1080p / 1 fps ≈ 4 GB/day"
+estimate undershoots by 2–3× for this camera at the current MJPEG quality
+setting. Plan for **~70 GB/week**, not 28.
+
 Plan disk cleanup or rotation accordingly. Recordings older than N days can be deleted:
 
 ```bash
@@ -467,3 +530,80 @@ du -sh /opt/parking/data/*
 # Emergency: delete old recordings
 find /opt/parking/data/recordings -name "*.avi" -mtime +7 -delete
 ```
+
+---
+
+## 13. Pulling data to the workstation
+
+The recorder PC is reachable from the workstation as the SSH host alias
+`bullpen` (defined in `~/.ssh/config` on the workstation, key
+`~/.ssh/id_bullpen`). The host runs sshd with fail2ban; the workstation's
+LAN IP and Tailscale IP are whitelisted in `/etc/fail2ban/jail.local`
+(`ignoreip` line) so that brief LAN drops on this side don't trigger bans.
+
+### One-shot pull for a single date (e.g., today)
+
+`rsync` is not installed on the Windows workstation. Use **tar over ssh**
+with `--skip-old-files` so existing local files are never overwritten and
+remote files are never deleted.
+
+```bash
+DATE=$(date +%F)               # or hard-code, e.g. DATE=2026-05-05
+NEXT=$(date -d "$DATE +1 day" +%F)
+DEST=D:/Projects/parking/data
+mkdir -p "$DEST"/{recordings,review/{crops,frames},status,logs}
+
+for sub in recordings review status logs detections analysis; do
+  echo "=== $sub ==="
+  ssh bullpen "cd /home/can/parking/data && \
+    find $sub -newermt '$DATE 00:00' -not -newermt '$NEXT 00:00' -type f \
+      | tar -cf - -T -" \
+    | tar -xvf - --skip-old-files -C "$DEST"
+done
+```
+
+Why these specific flags:
+
+- `find -newermt '<DATE> 00:00' -not -newermt '<DATE+1> 00:00'` — half-open
+  interval on local recorder time (PDT). Filenames also encode the
+  timestamp, so this is robust against mtime drift from copies.
+- `tar -cf - -T -` reads filenames from stdin (relative to the `cd`'d data
+  root), producing a tarball with paths like `recordings/2026-05-05_...avi`.
+- `tar -xvf - --skip-old-files` extracts and silently skips any file that
+  already exists locally — the load-bearing flag for "don't overwrite work
+  on the workstation."
+- No `--delete`-equivalent: the remote stays intact; bullpen retains the
+  authoritative copy.
+
+### Pulling a date range
+
+Replace the DATE/NEXT pair with whatever bounds you need. For everything
+since a cutoff, use a single `find -newermt '<cutoff>' -type f`. If the
+range is large, run it under `nohup` or in a background bash job — a full
+3-week catch-up is currently ~73 GB and will saturate the LAN for an hour
+or more.
+
+### Why not `rsync`
+
+`rsync` would normally be the obvious choice (`--ignore-existing` is the
+direct analogue of `--skip-old-files`, and it would also give resumable
+transfers). It is not packaged for Windows in the conda channels we use,
+and pulling in `cwrsync` or WSL adds an environment dependency that the
+project doesn't currently take. The tar-over-ssh recipe above gives
+equivalent semantics for the "pull a date" case at the cost of no
+mid-stream resume; if a transfer breaks, re-run the same command and
+`--skip-old-files` will cover the already-pulled files.
+
+### Recovering from a fail2ban block
+
+If repeated SSH timeouts (e.g., a LAN drop on the workstation side) cause
+fail2ban on bullpen to reject `kex_exchange_identification`, on bullpen:
+
+```bash
+sudo fail2ban-client status sshd
+sudo fail2ban-client set sshd unbanip <workstation-ip>
+```
+
+For a durable fix, ensure the workstation's IP(s) are in
+`/etc/fail2ban/jail.local` under `[DEFAULT] ignoreip = ...` and reload:
+`sudo systemctl reload fail2ban`.

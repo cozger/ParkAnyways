@@ -15,6 +15,12 @@ env/
 # Data (large files, generated)
 data/
 runs/
+recordings/
+pull-*.log
+
+# Personal / non-project documents
+docs/proton*
+docs/superpowers/
 
 # Test artifacts
 test_output/

@@ -135,11 +135,11 @@ class VehicleDetector:
         index: int = 0,
         quality: int = 95,
     ) -> Path:
-        """Save a crop to disk with timestamp-based naming.
+        """Save a crop to disk under a YYYY-MM-DD subdirectory.
 
         Returns the path to the saved file.
         """
-        output_dir = Path(output_dir)
+        output_dir = Path(output_dir) / timestamp.strftime("%Y-%m-%d")
         output_dir.mkdir(parents=True, exist_ok=True)
         filename = f"{timestamp.strftime('%Y-%m-%d_%H-%M-%S')}_car{index}.jpg"
         filepath = output_dir / filename

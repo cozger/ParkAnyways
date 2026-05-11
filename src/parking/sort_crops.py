@@ -66,18 +66,33 @@ def assign_pool(
     return POOL_REJECTED
 
 
+def _is_date_dir(name: str) -> bool:
+    """Return True if name matches YYYY-MM-DD format."""
+    if len(name) != 10:
+        return False
+    try:
+        from datetime import date
+        date.fromisoformat(name)
+        return True
+    except ValueError:
+        return False
+
+
 def _collect_crops(base_dir: Path) -> list[Path]:
-    """Return all .jpg crops in base_dir (flat) plus its pool subdirs.
+    """Return all .jpg crops in base_dir: flat root, date subdirs, and pool subdirs.
 
     Collects upfront rather than yielding, so file movements during
     processing do not re-enter the iteration (which would double-count
     crops that were moved from flat to a pool subdir in the same run).
     """
     crops = list(base_dir.glob("*.jpg"))
-    for pool in POOL_DIRS:
-        pool_dir = base_dir / pool
-        if pool_dir.exists():
-            crops.extend(pool_dir.glob("*.jpg"))
+    for subdir in base_dir.iterdir():
+        if not subdir.is_dir():
+            continue
+        if subdir.name in POOL_DIRS:
+            crops.extend(subdir.glob("*.jpg"))
+        elif _is_date_dir(subdir.name):
+            crops.extend(subdir.glob("*.jpg"))
     return sorted(crops)
 
 

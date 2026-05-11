@@ -1,12 +1,24 @@
-"""Whiteness scoring for vehicle crops.
+"""Color scoring for vehicle crops.
 
 Pure functions — given a crop image, return a continuous score in [0, 1]
-that approximates how "white" the vehicle body is. Used by preprocess.py
-to tag every crop and by sort_crops.py to assign crops to annotation pools.
+that approximates how strongly the vehicle body matches a target colour
+(white, blue, ...). Used by sort_crops.py and the review-queue builder.
+
+Each function trims a ``center_margin`` off the crop before scoring; the
+padded bbox fringe usually includes road/sky/adjacent vehicles that
+contaminate a body-colour estimate.
 """
 
 import cv2
 import numpy as np
+
+
+def _center(crop: np.ndarray, center_margin: float) -> np.ndarray:
+    """Return the central region of ``crop`` (margin-trimmed)."""
+    h, w = crop.shape[:2]
+    my = int(h * center_margin)
+    mx = int(w * center_margin)
+    return crop[my:h - my, mx:w - mx]
 
 
 def compute_whiteness(
@@ -15,30 +27,45 @@ def compute_whiteness(
     val_min: int = 180,
     center_margin: float = 0.15,
 ) -> float:
-    """Fraction of pixels in the center of the crop that are bright and
-    desaturated (white-ish).
+    """Fraction of central pixels that are bright and desaturated.
 
-    Uses HSV so warm-lit whites don't fail as "yellowish." The center trim
-    discards the padded bbox fringe that YOLO includes (road, sky, adjacent
-    vehicles), focusing the score on the vehicle body.
+    Whites have any hue but very low saturation and high value, so the
+    test is "S below ceiling AND V above floor". HSV (not RGB) so
+    warm-lit whites still pass.
 
-    Args:
-        crop: BGR image as a NumPy array of shape (H, W, 3).
-        sat_max: HSV saturation ceiling; pixels above this are not "white-ish".
-        val_min: HSV value floor; pixels below this are too dark.
-        center_margin: Fractional trim off each edge before scoring.
-            Example: 0.15 discards the outer 15% on each side.
-
-    Returns:
-        Score in [0, 1]. Returns 0.0 if the center region has no pixels
-        (e.g., crop too small for the given margin).
+    Returns 0.0 if the centre region has no pixels.
     """
-    h, w = crop.shape[:2]
-    my = int(h * center_margin)
-    mx = int(w * center_margin)
-    center = crop[my:h - my, mx:w - mx]
+    center = _center(crop, center_margin)
     if center.size == 0:
         return 0.0
     hsv = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)
     white = (hsv[..., 1] <= sat_max) & (hsv[..., 2] >= val_min)
     return float(white.mean())
+
+
+def compute_blueness(
+    crop: np.ndarray,
+    hue_min: int = 100,
+    hue_max: int = 130,
+    sat_min: int = 60,
+    val_min: int = 40,
+    center_margin: float = 0.15,
+) -> float:
+    """Fraction of central pixels whose hue falls in the blue band and
+    that are saturated and bright enough to count as a real blue.
+
+    Defaults span royal/navy/mid-blue (OpenCV hue scale 0..180). Tighten
+    the band for sky-blue only or widen toward 95..135 to also catch
+    cyan-tinged or purple-tinged blues. ``sat_min`` filters out greyish
+    near-blacks; ``val_min`` filters near-black shadows that the hue
+    test would otherwise admit nonsensically.
+
+    Returns 0.0 if the centre region has no pixels.
+    """
+    center = _center(crop, center_margin)
+    if center.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    blue = (h >= hue_min) & (h <= hue_max) & (s >= sat_min) & (v >= val_min)
+    return float(blue.mean())
