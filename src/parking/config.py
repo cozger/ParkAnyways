@@ -36,10 +36,10 @@ class Config:
     model_path: Path | None = None
 
     # Camera
-    camera_index: int = 0
-    camera_width: int = 1920
-    camera_height: int = 1080
-    fps: float = 1.0
+    camera_index: int = 1
+    camera_width: int = 3840
+    camera_height: int = 2160
+    fps: float = 5.0
     segment_minutes: int = 15
     night_mode: bool = False
     camera_brightness: int | None = None
@@ -47,16 +47,22 @@ class Config:
     camera_backlight_compensation: int | None = None
     detect_in_recorder: bool = True
 
+    # Encoder (libx264 intra-only, piped via ffmpeg subprocess)
+    # crf=23 medium ≈ 26% smaller than MJPG at visually-transparent quality;
+    # crf=20 slow squeezes ~14% more but uses ~3x the CPU.
+    encoder_preset: str = "medium"
+    encoder_crf: int = 23
+
     # Motion detection
-    mog2_history: int = 120
+    mog2_history: int = 30
     mog2_var_threshold: float = 16.0
     mog2_detect_shadows: bool = True
-    min_contour_area: int = 5000
+    min_contour_area: int = 20000
     mog2_warmup_frames: int = 120
 
     # Vehicle detection
     yolo_model: str = "yolov8s.pt"
-    min_crop_size: int = 80
+    min_crop_size: int = 120
     max_crop_aspect_ratio: float = 3.0
 
     # Classifier
@@ -102,9 +108,10 @@ class Config:
     web_port: int = 8080
     status_poll_interval: int = 5
 
-    # Operating hours (processes sleep outside this window)
-    operating_start_hour: int = 6   # 6 AM
-    operating_end_hour: int = 21    # 9 PM
+    # Operating hours (processes sleep outside this window, weekdays only)
+    operating_start_hour: int = 8   # 8 AM
+    operating_end_hour: int = 19    # 7 PM
+    operating_days: tuple = (0, 1, 2, 3, 4)  # Mon-Fri (Monday=0, Sunday=6)
 
     # Heartbeat
     heartbeat_interval: float = 10.0
@@ -128,8 +135,18 @@ class Config:
             self.pushover_user = os.environ.get("PUSHOVER_USER", "")
 
     def is_operating_hours(self) -> bool:
-        """Return True if current time is within the configured operating window."""
-        return self.operating_start_hour <= datetime.now().hour < self.operating_end_hour
+        """Return True if current time is within the configured operating window on a weekday."""
+        now = datetime.now()
+        if now.weekday() not in self.operating_days:
+            return False
+        return self.operating_start_hour <= now.hour < self.operating_end_hour
+
+    def sleep_reason(self) -> str:
+        """Return a human-readable reason why the system is sleeping."""
+        now = datetime.now()
+        if now.weekday() not in self.operating_days:
+            return "sleeping (weekend)"
+        return "sleeping (outside operating hours)"
 
     def ensure_dirs(self):
         """Create all data directories if they don't exist."""

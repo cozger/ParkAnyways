@@ -1,4 +1,10 @@
-"""24/7 video recorder — captures webcam frames and saves as timed MJPEG segments.
+"""24/7 video recorder — captures webcam frames and saves as timed H.264 segments.
+
+Frames are encoded by an ffmpeg subprocess that receives raw BGR on stdin.
+Output is intra-only (-g 1 -bf 0), so every frame is a key frame and
+random-access seeking is as cheap as with MJPEG. Motion detection and
+YOLO crop extraction continue to run on the raw frame BEFORE encoding,
+so the inline detection pipeline is unchanged.
 
 Uses camera.FrameSource for capture and heartbeat.Heartbeat for health reporting.
 
@@ -10,6 +16,7 @@ Usage:
 import argparse
 import json
 import logging
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +24,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from parking.camera import FrameSource
+from parking.camera import FrameSource, select_usb_camera
 from parking.config import Config, add_common_args, config_from_args
 from parking.detect import filter_by_motion
 from parking.heartbeat import Heartbeat
@@ -28,8 +35,91 @@ from parking.vehicle_detector import VehicleDetector
 logger = logging.getLogger(__name__)
 
 
+class FfmpegSegmentWriter:
+    """Pipes BGR frames to an ffmpeg subprocess for H.264 intra-only encoding.
+
+    Replaces cv2.VideoWriter so we get explicit control over GOP structure
+    (every frame is an I-frame, no B-frames) and rate control (libx264 CRF).
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        width: int,
+        height: int,
+        fps: float,
+        preset: str = "medium",
+        crf: int = 23,
+    ):
+        self.path = path
+        self.width = width
+        self.height = height
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-f", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "-s", f"{width}x{height}",
+            "-r", f"{fps:g}",
+            "-i", "-",
+            "-c:v", "libx264",
+            "-preset", preset,
+            "-crf", str(crf),
+            "-g", "1",
+            "-bf", "0",
+            "-pix_fmt", "yuv420p",
+            "-y", str(path),
+        ]
+        self._proc: subprocess.Popen | None = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def write(self, frame: np.ndarray) -> bool:
+        if self._proc is None or self._proc.stdin is None:
+            return False
+        try:
+            self._proc.stdin.write(frame.tobytes())
+            return True
+        except (BrokenPipeError, OSError) as e:
+            logger.error("ffmpeg writer pipe broken: %s", e)
+            self._drain_stderr_into_log()
+            self._proc = None
+            return False
+
+    def close(self, timeout: float = 30.0) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+            rc = self._proc.wait(timeout=timeout)
+            if rc != 0:
+                logger.warning("ffmpeg exited rc=%d", rc)
+                self._drain_stderr_into_log()
+        except subprocess.TimeoutExpired:
+            logger.error("ffmpeg did not exit within %.1fs; killing", timeout)
+            self._proc.kill()
+            self._proc.wait()
+            self._drain_stderr_into_log()
+        finally:
+            self._proc = None
+
+    def _drain_stderr_into_log(self) -> None:
+        if self._proc is None or self._proc.stderr is None:
+            return
+        try:
+            data = self._proc.stderr.read()
+            if data:
+                logger.warning("ffmpeg stderr: %s", data.decode(errors="replace")[-2000:])
+        except Exception:
+            pass
+
+
 class Recorder:
-    """Continuously records webcam footage as timed MJPEG segments."""
+    """Continuously records webcam footage as timed H.264 intra-only segments."""
 
     def __init__(self, config: Config):
         self.config = config
@@ -45,7 +135,7 @@ class Recorder:
             backlight_compensation=config.camera_backlight_compensation,
         )
         self.heartbeat = Heartbeat("recorder", config.status_dir)
-        self._writer: cv2.VideoWriter | None = None
+        self._writer: FfmpegSegmentWriter | None = None
         self._segment_start: datetime | None = None
         self._frames_in_segment = 0
         self._frames_total = 0
@@ -80,7 +170,7 @@ class Recorder:
 
     def _segment_path(self, timestamp: datetime) -> Path:
         """Generate path for a recording segment."""
-        filename = timestamp.strftime("%Y-%m-%d_%H-%M-%S") + ".avi"
+        filename = timestamp.strftime("%Y-%m-%d_%H-%M-%S") + ".mp4"
         return self.config.recordings_dir / filename
 
     def _start_segment(self, frame_shape: tuple) -> None:
@@ -89,16 +179,25 @@ class Recorder:
         now = datetime.now()
         path = self._segment_path(now)
         h, w = frame_shape[:2]
-        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
-        self._writer = cv2.VideoWriter(str(path), fourcc, self.config.fps, (w, h))
+        self._writer = FfmpegSegmentWriter(
+            path=path,
+            width=w,
+            height=h,
+            fps=self.config.fps,
+            preset=self.config.encoder_preset,
+            crf=self.config.encoder_crf,
+        )
         self._segment_start = now
         self._frames_in_segment = 0
-        logger.info("Started new segment: %s", path.name)
+        logger.info(
+            "Started new segment: %s (libx264 preset=%s crf=%d intra-only)",
+            path.name, self.config.encoder_preset, self.config.encoder_crf,
+        )
 
     def _close_segment(self) -> None:
         """Close the current segment if one is open."""
         if self._writer is not None:
-            self._writer.release()
+            self._writer.close()
             self._writer = None
             logger.info(
                 "Closed segment (%d frames)", self._frames_in_segment
@@ -160,7 +259,7 @@ class Recorder:
         """One iteration of the recording loop."""
         if not self.config.is_operating_hours():
             self._close_segment()
-            self.heartbeat.update("sleeping (outside operating hours)")
+            self.heartbeat.update(self.config.sleep_reason())
             time.sleep(30)
             return
 
@@ -286,6 +385,21 @@ def main():
     args = parser.parse_args()
     config = config_from_args(args)
 
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    )
+
+    if args.camera is None:
+        selected = select_usb_camera()
+        if selected is None:
+            logger.error(
+                "HDMI capture dongle not found — refusing to start. "
+                "Check the USB connection (a physical replug usually clears a wedged dongle)."
+            )
+            raise SystemExit(1)
+        config.camera_index = str(selected)
+
     if args.segment is not None:
         config.segment_minutes = args.segment
     if args.output is not None:
@@ -301,10 +415,6 @@ def main():
     if args.no_detect:
         config.detect_in_recorder = False
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    )
     Recorder(config).run()
 
 

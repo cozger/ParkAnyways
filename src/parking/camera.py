@@ -13,6 +13,60 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+# The parking camera is the HDMI capture dongle (lsusb 32e4:9415,
+# "USB Cam Manufacturer HDMI USB Camera"). It's a passthrough that streams
+# whatever HDMI source is plugged into it. We pin selection by name so that
+# /dev/videoN renumbering or other v4l devices on the bus don't cause the
+# wrong device to be picked.
+_REQUIRED_NAME_SUBSTRINGS = ("HDMI",)
+
+
+def list_v4l_capture_devices() -> list[tuple[Path, str]]:
+    """Return [(stable_by_id_path, by_id_name), ...] for every v4l capture endpoint.
+
+    Uses /dev/v4l/by-id/ symlinks so paths stay stable across replug.
+    Only the index0 endpoint per physical device is returned (cameras
+    expose multiple /dev/videoN nodes; index0 is the capture node).
+    """
+    by_id = Path("/dev/v4l/by-id")
+    if not by_id.is_dir():
+        return []
+    devices: list[tuple[Path, str]] = []
+    for link in sorted(by_id.iterdir()):
+        if not link.name.endswith("-video-index0"):
+            continue
+        devices.append((link, link.name))
+    return devices
+
+
+def select_usb_camera() -> Path | None:
+    """Pick the HDMI capture dongle (the parking camera).
+
+    Returns a stable /dev/v4l/by-id/... path matching one of
+    _REQUIRED_NAME_SUBSTRINGS, or None if no matching device is connected.
+    Other v4l devices are deliberately ignored — picking the wrong one would
+    silently produce broken recordings. Callers should treat None as a hard
+    failure (refuse to start, wait for replug).
+    """
+    all_devs = list_v4l_capture_devices()
+    if not all_devs:
+        logger.warning("No v4l capture devices found under /dev/v4l/by-id/")
+        return None
+    for path, name in all_devs:
+        if any(s.lower() in name.lower() for s in _REQUIRED_NAME_SUBSTRINGS):
+            resolved = path.resolve()
+            logger.info("Selected camera: %s -> %s", name, resolved)
+            return path
+        logger.info("Skipping non-matching capture device: %s", name)
+    logger.error(
+        "HDMI capture dongle not found. Available devices: %s. "
+        "Required name substrings: %s",
+        [name for _, name in all_devs],
+        list(_REQUIRED_NAME_SUBSTRINGS),
+    )
+    return None
+
+
 class FrameSource:
     """Captures frames from a webcam or video file with FPS throttling."""
 
@@ -71,6 +125,9 @@ class FrameSource:
 
     def _apply_tuning(self) -> None:
         """Apply camera tuning overrides via v4l2."""
+        if self.width is not None and self.height is not None and (self.width > 1920 or self.height > 1080):
+            # Force MJPG so the camera accepts resolutions above 1080p (YUYV tops out at 1080p)
+            self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         if self.width is not None:
             self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         if self.height is not None:

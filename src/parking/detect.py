@@ -17,7 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from parking.camera import FrameSource
+from parking.camera import FrameSource, select_usb_camera
 from parking.config import Config, add_common_args, config_from_args
 from parking.db import Database
 from parking.tracker import compute_iou
@@ -144,7 +144,7 @@ class DetectionPipeline:
                 config.model_path, config.classifier_input_size
             )
 
-        resolution = (1920, 1080)  # Default; updated once camera opens
+        resolution = (3840, 2160)  # Default; updated once camera opens
         self.tracker = VehicleTracker(
             iou_weight=config.tracker_iou_weight,
             max_cost=config.tracker_max_cost,
@@ -200,7 +200,7 @@ class DetectionPipeline:
         Returns list of detection dicts that were logged to DB this frame.
         """
         if not self.config.is_operating_hours():
-            self.heartbeat.update("sleeping (outside operating hours)")
+            self.heartbeat.update(self.config.sleep_reason())
             time.sleep(30)
             return []
 
@@ -358,15 +358,26 @@ def main():
     args = parser.parse_args()
     config = config_from_args(args)
 
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    )
+
+    if args.camera is None:
+        selected = select_usb_camera()
+        if selected is None:
+            logger.error(
+                "HDMI capture dongle not found — refusing to start. "
+                "Check the USB connection (a physical replug usually clears a wedged dongle)."
+            )
+            raise SystemExit(1)
+        config.camera_index = str(selected)
+
     if args.model is not None:
         config.model_path = args.model
     if args.conf is not None:
         config.classifier_confidence_threshold = args.conf
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    )
     DetectionPipeline(config).run()
 
 

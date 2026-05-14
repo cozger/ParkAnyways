@@ -1,18 +1,21 @@
 [Unit]
 Description=Parking Lot 24/7 Recorder
-After=network.target
+After=network.target mnt-ssd2.mount
+RequiresMountsFor=/mnt/ssd2
 
 [Service]
 Type=simple
 User=can
 WorkingDirectory=/home/can/parking
-ExecStart=/home/can/parking/.venv/bin/python -m parking.recorder --brightness 0 --gain 0 --backlight-compensation 1
+Environment=PARKING_DATA_DIR=/mnt/ssd2/parking
+ExecStartPre=/bin/mkdir -p /mnt/ssd2/parking/logs
+ExecStart=/home/can/parking/.venv/bin/python -m parking.recorder --brightness -20 --gain 0 --backlight-compensation 0
 Restart=always
 RestartSec=10
 
 # Logging
-StandardOutput=append:/home/can/parking/data/logs/recorder.log
-StandardError=append:/home/can/parking/data/logs/recorder.log
+StandardOutput=append:/mnt/ssd2/parking/logs/recorder.log
+StandardError=append:/mnt/ssd2/parking/logs/recorder.log
 
 # Keep running even if user logs out
 KillMode=process
