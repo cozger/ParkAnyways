@@ -26,11 +26,11 @@ class TestConfigDefaults:
 
     def test_default_numeric_values(self):
         cfg = Config()
-        assert cfg.fps == 1.0
-        assert cfg.camera_index == 0
+        assert cfg.fps == 5.0
+        assert cfg.camera_index == 1
         assert cfg.segment_minutes == 15
-        assert cfg.mog2_history == 120
-        assert cfg.min_crop_size == 80
+        assert cfg.mog2_history == 30
+        assert cfg.min_crop_size == 120
         assert cfg.classifier_input_size == 300
 
     def test_custom_data_dir(self, tmp_path):
@@ -66,8 +66,8 @@ class TestConfigFromArgs:
         add_common_args(parser)
         args = parser.parse_args([])
         cfg = config_from_args(args)
-        assert cfg.fps == 1.0
-        assert cfg.camera_index == 0
+        assert cfg.fps == 5.0
+        assert cfg.camera_index == 1
 
     def test_with_overrides(self, tmp_path):
         parser = argparse.ArgumentParser()
@@ -98,6 +98,36 @@ class TestWhitenessConfig:
         cfg = Config(whiteness_threshold_high=0.25, non_white_sample_rate=0.5)
         assert cfg.whiteness_threshold_high == 0.25
         assert cfg.non_white_sample_rate == 0.5
+
+
+class TestOverflowConfig:
+    def test_overflow_defaults_safe(self):
+        """No overflow path by default — feature opt-in."""
+        cfg = Config()
+        assert cfg.overflow_recordings_dir is None
+        assert cfg.overflow_min_free_gb == 20.0
+        assert cfg.overflow_hysteresis_gb == 10.0
+
+    def test_overflow_dir_explicit(self, tmp_path):
+        cfg = Config(overflow_recordings_dir=tmp_path / "hdd" / "rec")
+        assert cfg.overflow_recordings_dir == (tmp_path / "hdd" / "rec").resolve()
+
+    def test_overflow_dir_from_env(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PARKING_OVERFLOW_DIR", str(tmp_path / "hdd"))
+        cfg = Config()
+        assert cfg.overflow_recordings_dir == (tmp_path / "hdd").resolve()
+
+    def test_overflow_dir_explicit_overrides_env(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PARKING_OVERFLOW_DIR", str(tmp_path / "env_hdd"))
+        cfg = Config(overflow_recordings_dir=tmp_path / "explicit_hdd")
+        assert cfg.overflow_recordings_dir == (tmp_path / "explicit_hdd").resolve()
+
+    def test_overflow_dir_from_cli(self, tmp_path):
+        parser = argparse.ArgumentParser()
+        add_common_args(parser)
+        args = parser.parse_args(["--overflow-dir", str(tmp_path / "cli_hdd")])
+        cfg = config_from_args(args)
+        assert cfg.overflow_recordings_dir == (tmp_path / "cli_hdd").resolve()
 
 
 class TestConfigEnvVars:

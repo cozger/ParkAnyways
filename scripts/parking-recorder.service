@@ -2,12 +2,16 @@
 Description=Parking Lot 24/7 Recorder
 After=network.target mnt-ssd2.mount
 RequiresMountsFor=/mnt/ssd2
+# Overflow HDD: not 'Requires' — recorder must keep working on primary even
+# if the HDD never mounts. Listed so systemd waits for the mount when present.
+RequiresMountsFor=/mnt/hdd
 
 [Service]
 Type=simple
 User=can
 WorkingDirectory=/home/can/parking
 Environment=PARKING_DATA_DIR=/mnt/ssd2/parking
+Environment=PARKING_OVERFLOW_DIR=/mnt/hdd/parking/recordings
 ExecStartPre=/bin/mkdir -p /mnt/ssd2/parking/logs
 ExecStart=/home/can/parking/.venv/bin/python -m parking.recorder --brightness -20 --gain 0 --backlight-compensation 0
 Restart=always

@@ -10,6 +10,7 @@ import pytest
 
 from parking.config import Config
 from parking.recorder import Recorder
+from parking.overflow import OverflowRouter
 
 
 @pytest.fixture
@@ -40,7 +41,7 @@ class TestRecorderInit:
         rec = Recorder(recorder_config)
         ts = datetime(2026, 4, 1, 14, 30, 0)
         path = rec._segment_path(ts)
-        assert path.name == "2026-04-01_14-30-00.avi"
+        assert path.name == "2026-04-01_14-30-00.mp4"
         assert path.parent == recorder_config.recordings_dir
 
 
@@ -90,6 +91,9 @@ class TestRecordLoop:
         rec.heartbeat.should_write.return_value = False
         rec.source = MagicMock()
         rec.source.read_throttled.return_value = mock_frame
+        rec.router = MagicMock()
+        rec.router.choose_destination.return_value = recorder_config.recordings_dir
+        rec.router.current_target = "primary"
         rec._writer = None
         rec._segment_start = None
         rec._frames_in_segment = 0
@@ -108,9 +112,10 @@ class TestRecordLoop:
         rec = Recorder.__new__(Recorder)
         rec.config = recorder_config
         rec.heartbeat = MagicMock()
+        rec.notifier = MagicMock()
         rec.source = MagicMock()
         rec.source.read_throttled.return_value = None
-        rec.source.reconnect.return_value = True
+        rec.source.open.return_value = True  # _ensure_camera_open exits on first try
         rec._writer = None
         rec._segment_start = None
         rec._frames_in_segment = 0
@@ -119,8 +124,10 @@ class TestRecordLoop:
 
         rec._record_loop()
 
-        rec.source.reconnect.assert_called_once()
-        rec.heartbeat.update.assert_called_with("reconnecting")
+        # Heartbeat tagged 'reconnecting' on the failed frame read.
+        rec.heartbeat.update.assert_any_call("reconnecting")
+        # _ensure_camera_open() called source.open() at least once.
+        rec.source.open.assert_called()
 
     @patch.object(Recorder, "__init__", lambda self, config: None)
     def test_heartbeat_updated_on_interval(self, recorder_config, mock_frame):
@@ -131,6 +138,9 @@ class TestRecordLoop:
         rec.heartbeat.should_write.return_value = True
         rec.source = MagicMock()
         rec.source.read_throttled.return_value = mock_frame
+        rec.router = MagicMock()
+        rec.router.choose_destination.return_value = recorder_config.recordings_dir
+        rec.router.current_target = "primary"
         rec._writer = None
         rec._segment_start = None
         rec._frames_in_segment = 0
@@ -158,7 +168,7 @@ class TestSegmentFileOutput:
         rec._close_segment()
 
         # Find the created segment file
-        segments = list(recorder_config.recordings_dir.glob("*.avi"))
+        segments = list(recorder_config.recordings_dir.glob("*.mp4"))
         assert len(segments) == 1
 
         # Verify it's a valid video
@@ -193,8 +203,112 @@ class TestSegmentFileOutput:
         rec._writer.write(mock_frame)
         rec._close_segment()
 
-        segments = list(recorder_config.recordings_dir.glob("*.avi"))
+        segments = list(recorder_config.recordings_dir.glob("*.mp4"))
         assert len(segments) >= 1  # At least one segment (rotation may reuse same timestamp)
+
+
+class TestOverflowRouting:
+    """Recorder picks segment destination via OverflowRouter at rotation time."""
+
+    def test_router_built_from_config(self, recorder_config, tmp_path):
+        recorder_config.overflow_recordings_dir = tmp_path / "hdd"
+        recorder_config.overflow_min_free_gb = 30.0
+        recorder_config.overflow_hysteresis_gb = 5.0
+        rec = Recorder(recorder_config)
+        assert isinstance(rec.router, OverflowRouter)
+        assert rec.router.primary == recorder_config.recordings_dir
+        assert rec.router.overflow == (tmp_path / "hdd").resolve()
+        assert rec.router.min_free_gb == 30.0
+        assert rec.router.hysteresis_gb == 5.0
+
+    def test_router_overflow_none_when_unconfigured(self, recorder_config):
+        rec = Recorder(recorder_config)
+        assert rec.router.overflow is None
+
+    def test_segment_path_uses_router_destination(self, recorder_config, tmp_path):
+        recorder_config.overflow_recordings_dir = tmp_path / "hdd"
+        recorder_config.ensure_dirs()
+        rec = Recorder(recorder_config)
+
+        # Force router to return overflow.
+        rec.router.choose_destination = MagicMock(
+            return_value=tmp_path / "hdd" / "rec"
+        )
+
+        ts = datetime(2026, 4, 1, 14, 30, 0)
+        path = rec._segment_path(ts)
+        assert path == tmp_path / "hdd" / "rec" / "2026-04-01_14-30-00.mp4"
+
+    def test_start_segment_creates_overflow_dir(self, recorder_config, tmp_path):
+        """When the router returns the overflow dir, _start_segment ensures it exists."""
+        overflow = tmp_path / "hdd_target"
+        recorder_config.overflow_recordings_dir = overflow
+        recorder_config.ensure_dirs()
+        rec = Recorder(recorder_config)
+        rec.router.choose_destination = MagicMock(return_value=overflow)
+
+        rec._start_segment((480, 640, 3))
+        assert overflow.exists()
+        rec._close_segment()
+
+    def test_segments_land_in_routed_directories_across_rotation(
+        self, recorder_config, tmp_path
+    ):
+        """A forced primary->overflow transition routes the next segment to the HDD dir."""
+        primary = recorder_config.recordings_dir
+        overflow = tmp_path / "hdd_rec"
+        overflow.mkdir(parents=True, exist_ok=True)
+        recorder_config.overflow_recordings_dir = overflow
+        recorder_config.ensure_dirs()
+
+        rec = Recorder(recorder_config)
+        # Sequence: primary, then overflow, then overflow again.
+        rec.router.choose_destination = MagicMock(
+            side_effect=[primary, overflow, overflow]
+        )
+
+        frame_shape = (480, 640, 3)
+
+        rec._start_segment(frame_shape)
+        first_path = rec._writer.path
+        rec._close_segment()
+
+        rec._start_segment(frame_shape)
+        second_path = rec._writer.path
+        rec._close_segment()
+
+        assert first_path.parent == primary
+        assert second_path.parent == overflow
+
+    def test_heartbeat_includes_recording_target(
+        self, recorder_config, mock_frame, tmp_path
+    ):
+        recorder_config.overflow_recordings_dir = tmp_path / "hdd"
+        recorder_config.ensure_dirs()
+        rec = Recorder.__new__(Recorder)
+        rec.config = recorder_config
+        rec.heartbeat = MagicMock()
+        rec.heartbeat.should_write.return_value = True
+        rec.source = MagicMock()
+        rec.source.read_throttled.return_value = mock_frame
+        rec.notifier = MagicMock()
+        rec.router = MagicMock()
+        rec.router.choose_destination.return_value = recorder_config.recordings_dir
+        rec.router.current_target = "primary"
+        rec._writer = None
+        rec._segment_start = None
+        rec._frames_in_segment = 0
+        rec._frames_total = 0
+        rec._detect = False
+
+        rec._record_loop()
+
+        # Look at the kwargs of the running heartbeat call
+        rec.heartbeat.update.assert_called()
+        call = rec.heartbeat.update.call_args
+        assert call[0][0] == "running"
+        assert call[1].get("recording_target") == "primary"
+        rec._close_segment()
 
 
 class TestInlineDetection:
@@ -273,6 +387,9 @@ class TestInlineDetection:
         rec.heartbeat.should_write.return_value = False
         rec.source = MagicMock()
         rec.source.read_throttled.return_value = mock_frame
+        rec.router = MagicMock()
+        rec.router.choose_destination.return_value = recorder_config.recordings_dir
+        rec.router.current_target = "primary"
         rec._writer = None
         rec._segment_start = None
         rec._frames_in_segment = 0

@@ -29,6 +29,8 @@ from parking.config import Config, add_common_args, config_from_args
 from parking.detect import filter_by_motion
 from parking.heartbeat import Heartbeat
 from parking.motion import MotionDetector
+from parking.notify import build_notifier
+from parking.overflow import OverflowRouter
 from parking.preprocess import CropDeduplicator, compute_blur_score
 from parking.vehicle_detector import VehicleDetector
 
@@ -135,6 +137,21 @@ class Recorder:
             backlight_compensation=config.camera_backlight_compensation,
         )
         self.heartbeat = Heartbeat("recorder", config.status_dir)
+        self.notifier = build_notifier(
+            pushover_token=config.pushover_token,
+            pushover_user=config.pushover_user,
+            ntfy_topic=config.ntfy_topic,
+            ntfy_server=config.ntfy_server,
+            min_interval=config.notify_min_interval,
+        )
+        self.router = OverflowRouter(
+            primary=config.recordings_dir,
+            overflow=config.overflow_recordings_dir,
+            min_free_gb=config.overflow_min_free_gb,
+            hysteresis_gb=config.overflow_hysteresis_gb,
+            state_dir=config.status_dir,
+            notifier=self.notifier,
+        )
         self._writer: FfmpegSegmentWriter | None = None
         self._segment_start: datetime | None = None
         self._frames_in_segment = 0
@@ -169,15 +186,22 @@ class Recorder:
             }
 
     def _segment_path(self, timestamp: datetime) -> Path:
-        """Generate path for a recording segment."""
+        """Generate path for a recording segment.
+
+        Asks the OverflowRouter where the next segment should land — this is
+        the single decision boundary for primary-vs-overflow routing.
+        """
         filename = timestamp.strftime("%Y-%m-%d_%H-%M-%S") + ".mp4"
-        return self.config.recordings_dir / filename
+        return self.router.choose_destination() / filename
 
     def _start_segment(self, frame_shape: tuple) -> None:
         """Start a new video segment."""
         self._close_segment()
         now = datetime.now()
         path = self._segment_path(now)
+        # Make sure the chosen directory exists (router may have just switched
+        # to a freshly-mounted overflow disk).
+        path.parent.mkdir(parents=True, exist_ok=True)
         h, w = frame_shape[:2]
         self._writer = FfmpegSegmentWriter(
             path=path,
@@ -190,8 +214,8 @@ class Recorder:
         self._segment_start = now
         self._frames_in_segment = 0
         logger.info(
-            "Started new segment: %s (libx264 preset=%s crf=%d intra-only)",
-            path.name, self.config.encoder_preset, self.config.encoder_crf,
+            "Started new segment: %s -> %s (libx264 preset=%s crf=%d intra-only)",
+            path.name, path.parent, self.config.encoder_preset, self.config.encoder_crf,
         )
 
     def _close_segment(self) -> None:
@@ -218,18 +242,17 @@ class Recorder:
             self.source.set_night_mode(True)
 
         logger.info(
-            "Starting recorder: camera=%s fps=%.1f segment=%dmin output=%s detect=%s",
+            "Starting recorder: camera=%s fps=%.1f segment=%dmin output=%s detect=%s "
+            "notifier=%s",
             self.config.camera_index,
             self.config.fps,
             self.config.segment_minutes,
             self.config.recordings_dir,
             self._detect,
+            "configured" if self.notifier.is_configured else "disabled",
         )
 
-        if not self.source.open():
-            if not self.source.reconnect():
-                logger.error("Cannot open camera. Exiting.")
-                return
+        self._ensure_camera_open()
 
         try:
             while True:
@@ -240,6 +263,36 @@ class Recorder:
             self._close_segment()
             self.source.close()
             self.heartbeat.stop()
+
+    def _ensure_camera_open(self) -> None:
+        """Open the camera, escalating through USB recovery + operator alert.
+
+        Loops forever (until KeyboardInterrupt) until the camera is open.
+        The recorder no longer "gives up and exits" — that just produced
+        a 20-minute systemd restart loop while doing no useful work.
+        Now the process stays alive, runs the recovery cascade, and emits
+        a (rate-limited) push notification when only physical replug will fix it.
+        """
+        if self.source.open():
+            return
+        while True:
+            if self.source.reconnect():
+                return
+            # Software recovery exhausted — alert operator and wait for replug.
+            self.heartbeat.update("wedged_needs_replug")
+            logger.error(
+                "Camera wedged and software recovery exhausted; waiting for physical replug"
+            )
+            self.notifier.send(
+                "Parking camera: physical replug needed",
+                (
+                    "All software USB recovery exhausted for the HDMI capture dongle. "
+                    f"Recorder is paused at {datetime.now():%Y-%m-%d %H:%M:%S} "
+                    "until the dongle is physically unplugged and reconnected."
+                ),
+                priority=1,
+            )
+            time.sleep(self.config.wedge_wait_seconds)
 
     @staticmethod
     def _stamp_frame(frame: "np.ndarray") -> None:
@@ -268,10 +321,8 @@ class Recorder:
         if frame is None:
             logger.warning("Frame capture failed, attempting reconnect...")
             self.heartbeat.update("reconnecting")
-            if not self.source.reconnect():
-                logger.error("Reconnection failed. Waiting 30s before retry...")
-                time.sleep(30)
-                return
+            self._close_segment()  # ffmpeg can't finish a segment from a closed source
+            self._ensure_camera_open()
             return
 
         # Rotate segment if needed
@@ -299,6 +350,7 @@ class Recorder:
                 frames_total=self._frames_total,
                 frames_in_segment=self._frames_in_segment,
                 current_segment=self._segment_start.isoformat() if self._segment_start else None,
+                recording_target=self.router.current_target,
                 **extra,
             )
 

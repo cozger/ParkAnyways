@@ -10,7 +10,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from parking.usb_recovery import attempt_recovery, probe_device
+
 logger = logging.getLogger(__name__)
+
+
+def _is_v4l_by_id(source: int | str) -> bool:
+    """Check whether the source is a /dev/v4l/by-id/ path eligible for USB recovery."""
+    return isinstance(source, str) and "/dev/v4l/by-id/" in source
 
 
 # The parking camera is the HDMI capture dongle (lsusb 32e4:9415,
@@ -112,8 +119,16 @@ class FrameSource:
         return self._cap is not None and self._cap.isOpened()
 
     def open(self) -> bool:
-        """Open the video source. Returns True on success."""
+        """Open the video source. Returns True on success.
+
+        For USB v4l devices we first run a fast probe to detect wedge
+        before calling ``cv2.VideoCapture``, because cv2 blocks ~2 minutes
+        per attempt on a wedged uvcvideo node.
+        """
         self.close()
+        if _is_v4l_by_id(self.source) and not probe_device(Path(self.source)):
+            logger.warning("Device probe failed for %s — not attempting cv2 open", self.source)
+            return False
         self._cap = cv2.VideoCapture(self.source)
         if not self._cap.isOpened():
             logger.error("Failed to open video source: %s", self.source)
@@ -191,13 +206,42 @@ class FrameSource:
         return self.read()
 
     def reconnect(self) -> bool:
-        """Attempt to reopen the video source after a failure."""
+        """Attempt to reopen the video source after a failure.
+
+        For USB v4l devices: a small number of quick retries (handles
+        transient probe/open races during USB re-enumeration), then
+        escalate to the USB recovery cascade. Returns False only after
+        software-level recovery is exhausted — at that point physical
+        replug is needed.
+
+        For file/index sources: the original simple retry loop.
+        """
+        if _is_v4l_by_id(self.source):
+            return self._reconnect_usb()
         for attempt in range(1, self.max_retries + 1):
             logger.info("Reconnection attempt %d/%d...", attempt, self.max_retries)
             if self.open():
                 return True
             time.sleep(self.retry_delay)
         logger.error("All %d reconnection attempts failed", self.max_retries)
+        return False
+
+    def _reconnect_usb(self) -> bool:
+        """USB-aware reconnect: probe→quick-retry→recovery cascade."""
+        quick_attempts = 3
+        for attempt in range(1, quick_attempts + 1):
+            logger.info("Reconnection attempt %d/%d (quick)...", attempt, quick_attempts)
+            if self.open():
+                return True
+            time.sleep(1.0)
+        logger.warning("Quick reconnects exhausted; escalating to USB recovery cascade")
+        method = attempt_recovery(Path(self.source))
+        if method is None:
+            logger.error("USB recovery cascade exhausted — physical replug required")
+            return False
+        if self.open():
+            return True
+        logger.error("Cascade reported %s succeeded but cv2 open still failed", method)
         return False
 
     def get_resolution(self) -> tuple[int, int] | None:

@@ -1,0 +1,106 @@
+#!/bin/bash
+# Privileged USB recovery operations on the HDMI capture dongle.
+#
+# Installed at /usr/local/bin/parking-usb-recover. Invoked via NOPASSWD sudo
+# from the parking recorder when its UVC streaming interface wedges (kernel
+# logs `uvcvideo ...: Failed to set UVC probe control : -110`).
+#
+# The dongle is located by USB vendor:product (32e4:9415) so the script is
+# robust to bus/port renumbering — a bug in the previous reset script that
+# hardcoded the wrong port.
+
+set -euo pipefail
+
+VENDOR="32e4"
+PRODUCT="9415"
+
+find_sysfs() {
+    for d in /sys/bus/usb/devices/*/idVendor; do
+        v=$(cat "$d" 2>/dev/null || true)
+        p=$(cat "${d/idVendor/idProduct}" 2>/dev/null || true)
+        if [ "$v" = "$VENDOR" ] && [ "$p" = "$PRODUCT" ]; then
+            dirname "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+method="${1:-}"
+
+if [ "$method" = "" ] || [ "$method" = "-h" ] || [ "$method" = "--help" ]; then
+    echo "Usage: $0 {info|uvc-rebind|usb-rebind|authorized-cycle|bus-reset}" >&2
+    exit 1
+fi
+
+SYSFS=$(find_sysfs) || { echo "ERROR: dongle ${VENDOR}:${PRODUCT} not found in /sys/bus/usb/devices/" >&2; exit 2; }
+NAME=$(basename "$SYSFS")
+
+case "$method" in
+    info)
+        echo "sysfs=$SYSFS"
+        echo "name=$NAME"
+        echo "busnum=$(cat "$SYSFS/busnum")"
+        echo "devnum=$(cat "$SYSFS/devnum")"
+        echo "authorized=$(cat "$SYSFS/authorized")"
+        echo "product=$(cat "$SYSFS/product" 2>/dev/null || echo '?')"
+        echo "serial=$(cat "$SYSFS/serial" 2>/dev/null || echo '?')"
+        ;;
+
+    uvc-rebind)
+        # Rebind uvcvideo on each interface bound to it.
+        any=0
+        for iface_link in /sys/bus/usb/drivers/uvcvideo/${NAME}:*; do
+            [ -L "$iface_link" ] || continue
+            iface_name=$(basename "$iface_link")
+            echo "$iface_name" > /sys/bus/usb/drivers/uvcvideo/unbind
+            sleep 0.5
+            echo "$iface_name" > /sys/bus/usb/drivers/uvcvideo/bind
+            echo "uvc-rebind $iface_name OK"
+            any=1
+        done
+        [ "$any" = "1" ] || { echo "ERROR: no uvcvideo interfaces bound under $NAME" >&2; exit 3; }
+        ;;
+
+    usb-rebind)
+        # Unbind/rebind at the usb driver layer. Forces full re-probe of the
+        # USB device (rerun of GET_DESCRIPTOR + SET_CONFIGURATION sequence).
+        echo "$NAME" > /sys/bus/usb/drivers/usb/unbind
+        sleep 1
+        echo "$NAME" > /sys/bus/usb/drivers/usb/bind
+        echo "usb-rebind $NAME OK"
+        ;;
+
+    authorized-cycle)
+        # Logical disconnect via sysfs authorized toggle. Does NOT cycle VBUS,
+        # so the dongle's internal SoC retains state. Useful only if wedge
+        # is in the kernel-side state, not the dongle firmware.
+        echo 0 > "$SYSFS/authorized"
+        sleep 1
+        echo 1 > "$SYSFS/authorized"
+        echo "authorized-cycle $NAME OK"
+        ;;
+
+    bus-reset)
+        # USBDEVFS_RESET ioctl — sends a USB bus reset on the wire, forcing
+        # the device to re-do its USB enumeration handshake. This is the
+        # closest software equivalent to a physical replug short of cutting
+        # VBUS, and is the most likely software fix for the firmware-level
+        # wedge we observe (UVC probe control ETIMEDOUT after reboot).
+        busnum=$(cat "$SYSFS/busnum")
+        devnum=$(cat "$SYSFS/devnum")
+        node=$(printf "/dev/bus/usb/%03d/%03d" "$busnum" "$devnum")
+        if [ ! -e "$node" ]; then
+            echo "ERROR: $node missing" >&2
+            exit 4
+        fi
+        /usr/bin/usbreset "$node"
+        echo "bus-reset $node OK"
+        ;;
+
+    *)
+        echo "ERROR: unknown method: $method" >&2
+        echo "Usage: $0 {info|uvc-rebind|usb-rebind|authorized-cycle|bus-reset}" >&2
+        exit 1
+        ;;
+esac

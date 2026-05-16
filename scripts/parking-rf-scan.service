@@ -1,0 +1,33 @@
+[Unit]
+Description=Parking Lot RF Scan (BLE + WiFi probe collection)
+After=network.target bluetooth.service mnt-ssd2.mount
+Wants=bluetooth.service
+RequiresMountsFor=/mnt/ssd2
+
+[Service]
+Type=simple
+User=can
+WorkingDirectory=/home/can/parking
+Environment=PARKING_DATA_DIR=/mnt/ssd2/parking
+# Override the YAML adapter list at runtime with this env var if needed:
+#   Environment=PARKING_RF_SCAN_ADAPTERS=hci0:internal-mt7921:omni;hci1:usb-dongle:panel
+ExecStartPre=/bin/mkdir -p /mnt/ssd2/parking/rf_scan /mnt/ssd2/parking/logs
+ExecStart=/home/can/parking/.venv/bin/python -m parking.rf_scan --config /home/can/parking/config/rf_scan_adapters.yaml
+Restart=always
+RestartSec=10
+
+# Logging
+StandardOutput=append:/mnt/ssd2/parking/logs/rf_scan.log
+StandardError=append:/mnt/ssd2/parking/logs/rf_scan.log
+
+# Bluetooth/DBus access. The 'bluetooth' supplementary group plus
+# CAP_NET_RAW lets bluez accept SetDiscoveryFilter without root. If
+# DBus still rejects the user, install /etc/dbus-1/system.d/bluetooth.conf
+# rules permitting org.bluez calls from the 'bluetooth' group.
+SupplementaryGroups=bluetooth
+
+# Keep running even if user logs out
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

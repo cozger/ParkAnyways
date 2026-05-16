@@ -35,6 +35,13 @@ class Config:
     db_path: Path | None = None
     model_path: Path | None = None
 
+    # Overflow recording target (HDD). When primary disk free space drops below
+    # ``overflow_min_free_gb``, new segments are written here instead.
+    # None disables the feature entirely (existing single-disk behaviour).
+    overflow_recordings_dir: Path | None = None
+    overflow_min_free_gb: float = 20.0
+    overflow_hysteresis_gb: float = 10.0
+
     # Camera
     camera_index: int = 1
     camera_width: int = 3840
@@ -45,7 +52,7 @@ class Config:
     camera_brightness: int | None = None
     camera_gain: int | None = None
     camera_backlight_compensation: int | None = None
-    detect_in_recorder: bool = True
+    detect_in_recorder: bool = False
 
     # Encoder (libx264 intra-only, piped via ffmpeg subprocess)
     # crf=23 medium ≈ 26% smaller than MJPG at visually-transparent quality;
@@ -102,6 +109,12 @@ class Config:
     # Notifications
     pushover_token: str = ""
     pushover_user: str = ""
+    ntfy_topic: str = ""
+    ntfy_server: str = "https://ntfy.sh"
+    notify_min_interval: float = 300.0
+
+    # Camera wedge recovery
+    wedge_wait_seconds: float = 15.0
 
     # Web
     web_host: str = "0.0.0.0"
@@ -128,11 +141,21 @@ class Config:
         self.status_dir = self.status_dir or self.data_dir / "status"
         self.db_path = self.db_path or self.data_dir / "parking.db"
 
-        # Load Pushover creds from env if not set
+        # Overflow target: explicit constructor arg wins; otherwise env var; else None.
+        if self.overflow_recordings_dir is None:
+            env_overflow = os.environ.get("PARKING_OVERFLOW_DIR", "").strip()
+            if env_overflow:
+                self.overflow_recordings_dir = Path(env_overflow)
+        if self.overflow_recordings_dir is not None:
+            self.overflow_recordings_dir = Path(self.overflow_recordings_dir).resolve()
+
+        # Load notification creds from env if not set
         if not self.pushover_token:
             self.pushover_token = os.environ.get("PUSHOVER_TOKEN", "")
         if not self.pushover_user:
             self.pushover_user = os.environ.get("PUSHOVER_USER", "")
+        if not self.ntfy_topic:
+            self.ntfy_topic = os.environ.get("PARKING_NTFY_TOPIC", "")
 
     def is_operating_hours(self) -> bool:
         """Return True if current time is within the configured operating window on a weekday."""
@@ -167,6 +190,11 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--camera", type=int, help="Camera index")
     parser.add_argument("--fps", type=float, help="Frames per second")
     parser.add_argument("--db", type=Path, help="SQLite database path")
+    parser.add_argument(
+        "--overflow-dir",
+        type=Path,
+        help="Secondary recordings directory (HDD) for use when primary disk fills up",
+    )
 
 
 def config_from_args(args: argparse.Namespace) -> Config:
@@ -180,4 +208,6 @@ def config_from_args(args: argparse.Namespace) -> Config:
         overrides["fps"] = args.fps
     if getattr(args, "db", None) is not None:
         overrides["db_path"] = args.db
+    if getattr(args, "overflow_dir", None) is not None:
+        overrides["overflow_recordings_dir"] = args.overflow_dir
     return Config(**overrides)

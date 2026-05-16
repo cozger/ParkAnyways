@@ -1,0 +1,28 @@
+# BLE adapter inventory for the rf_scan pipeline.
+#
+# Each entry maps one physical Bluetooth radio to a stable label and a
+# differential-analysis role. Re-edit this file (no code change) when
+# you plug/unplug a USB BLE dongle, then restart parking-rf-scan.
+#
+# Fields:
+#   hci   Linux hci device name as shown by `hciconfig -a` / `bluetoothctl list`.
+#         Use null on platforms without hci naming (Windows).
+#   id    Stable label written into every BLE row in scans.db. Pick something
+#         that survives hci renumbering — e.g. "internal-mt7921" or
+#         "usb-csr-dongle-A".
+#   role  'panel' (directional, gives bearing) or 'omni' (reference).
+#         null = record but exclude from differential views.
+#
+# Override at runtime without touching this file:
+#   PARKING_RF_SCAN_ADAPTERS="hci0:internal-mt7921:omni;hci1:usb-dongle:panel"
+#
+# Current host (2026-05-15): MT7921 PCIe combo card just installed.
+# WiFi half is online; the BT half exposes a single internal hci once
+# btusb + the MT7922 firmware load. No directional dongle is plugged
+# in yet, so the single radio is treated as 'omni' (reference) — when a
+# panel-antenna dongle arrives, append a second entry with role: panel.
+
+adapters:
+  - hci: hci0
+    id: hci0-internal-mt7921
+    role: omni

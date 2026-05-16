@@ -31,6 +31,10 @@ psutil
 # Notifications
 requests
 
+# RF scan (BLE advertisement collection alongside camera)
+bleak
+pyyaml
+
 # Testing
 pytest
 pytest-cov
