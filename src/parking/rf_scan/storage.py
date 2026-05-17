@@ -64,6 +64,18 @@ CREATE TABLE IF NOT EXISTS wifi_probes (
     adapter_id      TEXT    NOT NULL DEFAULT 'default',
     adapter_role    TEXT
 );
+
+-- User-assigned identity labels for devices we want to corroborate
+-- against vision detections. `category` lets us partition the device
+-- space ('enforcement', 'resident', 'visitor', 'noise', ...) so the
+-- analyzer can subtract known background populations.
+CREATE TABLE IF NOT EXISTS ble_device_labels (
+    mac       TEXT    PRIMARY KEY,
+    label     TEXT    NOT NULL,
+    category  TEXT,
+    notes     TEXT,
+    added_ns  INTEGER NOT NULL
+);
 """
 
 # Indexes are created AFTER the schema migration so that indexes
@@ -141,6 +153,54 @@ GROUP BY session_id, mac;
 """.format(bucket_s=PAIRING_BUCKET_SECONDS)
 
 
+# Cross-session aggregation: lifetime stats per MAC and a derived
+# classification (background/recurring/transient). These power the
+# "is this device recurring" question and let the analyzer subtract
+# known-background populations when corroborating vision detections.
+RECURRENCE_VIEWS = """
+DROP VIEW IF EXISTS ble_device_recurrence;
+CREATE VIEW ble_device_recurrence AS
+SELECT
+    a.mac,
+    l.label,
+    l.category,
+    l.notes,
+    COUNT(*)                                                                       AS total_hits,
+    COUNT(DISTINCT a.session_id)                                                   AS sessions_seen,
+    COUNT(DISTINCT date(a.ts_ns/1000000000, 'unixepoch', 'localtime'))             AS days_active,
+    COUNT(DISTINCT strftime('%H', a.ts_ns/1000000000, 'unixepoch', 'localtime'))   AS hours_of_day_seen,
+    MIN(a.ts_ns) AS first_seen_ns,
+    MAX(a.ts_ns) AS last_seen_ns,
+    MAX(a.rssi)  AS max_rssi,
+    AVG(a.rssi)  AS avg_rssi,
+    (SELECT name FROM ble_advertisements
+     WHERE mac = a.mac AND name IS NOT NULL
+     ORDER BY ts_ns DESC LIMIT 1)                                                  AS last_known_name
+FROM ble_advertisements a
+LEFT JOIN ble_device_labels l ON l.mac = a.mac
+GROUP BY a.mac;
+
+DROP VIEW IF EXISTS ble_device_classification;
+CREATE VIEW ble_device_classification AS
+SELECT
+    mac, label, category, notes,
+    total_hits, sessions_seen, days_active, hours_of_day_seen,
+    first_seen_ns, last_seen_ns, max_rssi, avg_rssi, last_known_name,
+    CASE
+        WHEN category IS NOT NULL                       THEN category
+        WHEN days_active >= 5 OR sessions_seen >= 10    THEN 'background'
+        WHEN days_active >= 2                           THEN 'recurring'
+        ELSE                                                 'transient'
+    END AS classification
+FROM ble_device_recurrence;
+"""
+
+
+def _normalize_mac(mac: str) -> str:
+    """Strip separators and lowercase so callers can pass any common format."""
+    return mac.lower().replace(":", "").replace("-", "")
+
+
 @dataclass(frozen=True)
 class BleRecord:
     ts_ns: int
@@ -180,6 +240,7 @@ class Storage:
             self._migrate_if_needed(conn)
             conn.executescript(POST_MIGRATION_INDEXES)
             conn.executescript(DIFFERENTIAL_VIEWS)
+            conn.executescript(RECURRENCE_VIEWS)
 
     def _migrate_if_needed(self, conn: sqlite3.Connection) -> None:
         """Add adapter columns to pre-existing tables (idempotent)."""
@@ -274,6 +335,46 @@ class Storage:
                 rows,
             )
         return len(rows)
+
+    # ---- device label CRUD (for vision-corroboration / noise subtraction) ----
+
+    def upsert_device_label(
+        self,
+        mac: str,
+        label: str,
+        category: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> None:
+        """Insert or update a user-assigned identity for a MAC."""
+        mac = _normalize_mac(mac)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO ble_device_labels(mac, label, category, notes, added_ns)"
+                " VALUES (?,?,?,?,?)"
+                " ON CONFLICT(mac) DO UPDATE SET"
+                "   label=excluded.label,"
+                "   category=COALESCE(excluded.category, ble_device_labels.category),"
+                "   notes=COALESCE(excluded.notes, ble_device_labels.notes)",
+                (mac, label, category, notes, time.time_ns()),
+            )
+
+    def delete_device_label(self, mac: str) -> int:
+        mac = _normalize_mac(mac)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM ble_device_labels WHERE mac=?", (mac,))
+            return cur.rowcount
+
+    def get_device_label(self, mac: str) -> Optional[dict]:
+        mac = _normalize_mac(mac)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT label, category, notes, added_ns FROM ble_device_labels WHERE mac=?",
+                (mac,),
+            ).fetchone()
+            if not row:
+                return None
+            return {"mac": mac, "label": row[0], "category": row[1],
+                    "notes": row[2], "added_ns": row[3]}
 
     def session_summary(self, session_id: int) -> dict:
         with self._lock, self._connect() as conn:
