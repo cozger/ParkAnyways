@@ -1,0 +1,11 @@
+# Disable USB autosuspend on the HDMI capture dongle (32e4:9415).
+#
+# The dongle's UVC firmware wedges after entering autosuspend during the
+# recorder's nightly idle window (operating hours 08:00-19:00). Once wedged,
+# no software-level USB recovery (sysfs unbind/bind, authorized=0 cycle,
+# USBDEVFS_RESET) clears it — only a physical replug that cuts VBUS
+# power-cycles the SoC. Keeping power/control=on prevents the trigger.
+#
+# Installed by scripts/setup-sudoers.sh to /etc/udev/rules.d/.
+
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="32e4", ATTR{idProduct}=="9415", TEST=="power/control", ATTR{power/control}="on"

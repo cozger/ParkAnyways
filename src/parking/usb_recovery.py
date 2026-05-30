@@ -136,6 +136,14 @@ def attempt_recovery(by_id_path: Path | str) -> str | None:
     waiting for the operator to replug.
     """
     path = Path(by_id_path)
+    # If a previous cascade was SIGKILL'd between authorized-cycle's
+    # echo 0 and echo 1, the device is stranded at authorized=0 — a poison
+    # state where uvc-rebind/usb-rebind get ENODEV instantly and only the
+    # repoisoning authorized-cycle runs at all. Always issue an idempotent
+    # async reauthorize first and let the kernel re-enumerate before the
+    # cascade proper touches anything.
+    _run_recovery_method("reauthorize")
+    time.sleep(SETTLE_AFTER_RECOVERY_SEC)
     for method in CASCADE_METHODS:
         logger.info("USB recovery: trying %s ...", method)
         if not _run_recovery_method(method):

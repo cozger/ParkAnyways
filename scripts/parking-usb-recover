@@ -29,7 +29,7 @@ find_sysfs() {
 method="${1:-}"
 
 if [ "$method" = "" ] || [ "$method" = "-h" ] || [ "$method" = "--help" ]; then
-    echo "Usage: $0 {info|uvc-rebind|usb-rebind|authorized-cycle|bus-reset}" >&2
+    echo "Usage: $0 {info|reauthorize|uvc-rebind|usb-rebind|authorized-cycle|bus-reset}" >&2
     exit 1
 fi
 
@@ -71,14 +71,43 @@ case "$method" in
         echo "usb-rebind $NAME OK"
         ;;
 
+    reauthorize)
+        # Idempotent best-effort: ensure the device isn't stranded at
+        # authorized=0 from a prior crashed authorized-cycle. Backgrounded
+        # via setsid+timeout for the same hang-protection reason as
+        # authorized-cycle below.
+        cur=$(cat "$SYSFS/authorized" 2>/dev/null || echo "?")
+        if [ "$cur" = "1" ]; then
+            echo "reauthorize $NAME no-op (already authorized=1)"
+        else
+            setsid timeout 30 sh -c "echo 1 > '$SYSFS/authorized'" </dev/null >/dev/null 2>&1 &
+            disown
+            echo "reauthorize $NAME issued (async, was authorized=$cur)"
+        fi
+        ;;
+
     authorized-cycle)
         # Logical disconnect via sysfs authorized toggle. Does NOT cycle VBUS,
         # so the dongle's internal SoC retains state. Useful only if wedge
         # is in the kernel-side state, not the dongle firmware.
-        echo 0 > "$SYSFS/authorized"
-        sleep 1
-        echo 1 > "$SYSFS/authorized"
-        echo "authorized-cycle $NAME OK"
+        #
+        # CRITICAL: the re-auth half (`echo 1 > authorized`) triggers USB
+        # re-enumeration, which blocks in the kernel until the device responds
+        # to GET_DESCRIPTOR. On a wedged device this can exceed the Python
+        # wrapper's 15s subprocess timeout. If we get SIGKILL'd between
+        # `echo 0` and `echo 1`, the device is stranded at authorized=0 — a
+        # poison state where uvc-rebind/usb-rebind get ENODEV every retry
+        # and only this method even runs, perpetuating the poison. Run the
+        # whole cycle in a detached subshell with `setsid` so it survives
+        # parent SIGKILL, with `timeout 30` so a permanently-hung kernel
+        # write doesn't accumulate zombies across cascade iterations.
+        setsid bash -c "
+            echo 0 > '$SYSFS/authorized'
+            sleep 1
+            timeout 30 sh -c \"echo 1 > '$SYSFS/authorized'\"
+        " </dev/null >/dev/null 2>&1 &
+        disown
+        echo "authorized-cycle $NAME issued (async)"
         ;;
 
     bus-reset)
@@ -100,7 +129,7 @@ case "$method" in
 
     *)
         echo "ERROR: unknown method: $method" >&2
-        echo "Usage: $0 {info|uvc-rebind|usb-rebind|authorized-cycle|bus-reset}" >&2
+        echo "Usage: $0 {info|reauthorize|uvc-rebind|usb-rebind|authorized-cycle|bus-reset}" >&2
         exit 1
         ;;
 esac
