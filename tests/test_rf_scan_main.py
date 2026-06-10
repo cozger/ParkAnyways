@@ -11,7 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from parking.config import Config
-from parking.rf_scan.__main__ import seconds_until_window_close
+from parking.rf_scan.__main__ import (
+    rf_scan_in_window,
+    seconds_until_rf_scan_close,
+    seconds_until_window_close,
+)
 
 
 @pytest.fixture
@@ -67,3 +71,42 @@ class TestIsOperatingHoursReuse:
             "parking.config.datetime", MagicMock(now=lambda: fake_now)
         )
         assert not operating_config.is_operating_hours()
+
+
+class TestRfScanWindow:
+    """Pre/post-roll widening of the rf_scan window — independent of
+    Config.is_operating_hours() so we can catch officer activity that
+    bookends the recorder's hours."""
+
+    def test_pre_roll_opens_window_early(self, operating_config):
+        # operating_config: 07:00-19:00, weekday. With pre_roll=30 the
+        # scan window opens at 06:30, so 06:45 is inside it.
+        now = dt.datetime(2026, 5, 11, 6, 45, 0)  # Monday
+        assert rf_scan_in_window(operating_config, 30, 0, now)
+
+    def test_pre_roll_does_not_open_arbitrarily_early(self, operating_config):
+        # 06:29:59 is still before the widened open (06:30).
+        now = dt.datetime(2026, 5, 11, 6, 29, 59)
+        assert not rf_scan_in_window(operating_config, 30, 0, now)
+
+    def test_post_roll_keeps_window_open_late(self, operating_config):
+        # 19:15 with post_roll=30 is inside the widened window (19:30 close).
+        now = dt.datetime(2026, 5, 11, 19, 15, 0)
+        assert rf_scan_in_window(operating_config, 0, 30, now)
+
+    def test_post_roll_close_arithmetic(self, operating_config):
+        # At 19:00 exactly, post_roll=30 → 30 minutes (1800s) left.
+        now = dt.datetime(2026, 5, 11, 19, 0, 0)
+        assert seconds_until_rf_scan_close(operating_config, 30, now) == 1800.0
+
+    def test_zero_offsets_match_recorder_window(self, operating_config):
+        # No widening → identical to recorder's operating-hours gate.
+        inside = dt.datetime(2026, 5, 11, 12, 0, 0)
+        outside = dt.datetime(2026, 5, 11, 6, 59, 59)
+        assert rf_scan_in_window(operating_config, 0, 0, inside)
+        assert not rf_scan_in_window(operating_config, 0, 0, outside)
+
+    def test_weekend_stays_closed_even_with_offsets(self, operating_config):
+        # Pre/post-roll doesn't override operating_days.
+        sat = dt.datetime(2026, 5, 16, 12, 0, 0)
+        assert not rf_scan_in_window(operating_config, 60, 60, sat)

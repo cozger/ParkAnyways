@@ -54,6 +54,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Free-text note saved with the session row")
     p.add_argument("--ignore-operating-hours", action="store_true",
                    help="Run 24/7 instead of mirroring the recorder's working hours")
+    p.add_argument("--pre-roll-min", type=int, default=30,
+                   help="Open the BLE scan window N minutes before the recorder's "
+                        "operating-hours start (default: %(default)s). Catches "
+                        "enforcement-officer devices that arrive before recording starts.")
+    p.add_argument("--post-roll-min", type=int, default=30,
+                   help="Keep the BLE scan window open N minutes after the recorder's "
+                        "operating-hours end (default: %(default)s).")
     p.add_argument("--verbose", "-v", action="store_true")
     return p.parse_args(argv)
 
@@ -70,6 +77,46 @@ def seconds_until_window_close(config: Config, now: datetime | None = None) -> f
         hour=config.operating_end_hour, minute=0, second=0, microsecond=0,
     )
     return max(0.0, (end_today - now).total_seconds())
+
+
+def rf_scan_in_window(
+    config: Config,
+    pre_roll_min: int,
+    post_roll_min: int,
+    now: datetime | None = None,
+) -> bool:
+    """True iff we're inside the rf_scan window today.
+
+    The rf_scan window widens the recorder's operating hours by
+    ``pre_roll_min`` minutes on the leading edge and ``post_roll_min``
+    on the trailing edge, so we can catch enforcement-officer devices
+    that arrive before recording starts or linger after it stops.
+    """
+    now = now or datetime.now()
+    if now.weekday() not in config.operating_days:
+        return False
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    open_t = midnight + timedelta(
+        minutes=config.operating_start_hour * 60 - pre_roll_min,
+    )
+    close_t = midnight + timedelta(
+        minutes=config.operating_end_hour * 60 + post_roll_min,
+    )
+    return open_t <= now < close_t
+
+
+def seconds_until_rf_scan_close(
+    config: Config,
+    post_roll_min: int,
+    now: datetime | None = None,
+) -> float:
+    """Seconds until the rf_scan window closes today (post-roll included)."""
+    now = now or datetime.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    close_t = midnight + timedelta(
+        minutes=config.operating_end_hour * 60 + post_roll_min,
+    )
+    return max(0.0, (close_t - now).total_seconds())
 
 
 def _resolve_db_path(arg_db: Path | None) -> Path:
@@ -128,10 +175,15 @@ async def _amain(argv: list[str] | None = None) -> int:
     if args.ignore_operating_hours:
         mode = "24/7"
     else:
+        # Show the widened (pre/post-roll) window since that's what we
+        # actually gate on.
+        start_total = recorder_cfg.operating_start_hour * 60 - args.pre_roll_min
+        end_total   = recorder_cfg.operating_end_hour   * 60 + args.post_roll_min
         mode = (f"operating-hours-gated "
-                f"[{recorder_cfg.operating_start_hour:02d}:00-"
-                f"{recorder_cfg.operating_end_hour:02d}:00 "
-                f"on days {sorted(recorder_cfg.operating_days)}]")
+                f"[{start_total // 60:02d}:{start_total % 60:02d}-"
+                f"{end_total // 60:02d}:{end_total % 60:02d} "
+                f"on days {sorted(recorder_cfg.operating_days)}, "
+                f"pre={args.pre_roll_min}m post={args.post_roll_min}m]")
     logger.info("rf_scan: db=%s adapters=[%s] mode=%s duration=%s",
                 db_path, descs, mode, args.duration or "until window close")
 
@@ -163,11 +215,11 @@ async def _amain(argv: list[str] | None = None) -> int:
         return 0
 
     # Mode B: operating-hours gated. Outer loop: while not shut down,
-    # if we're in the window, run a session bounded by the window close;
-    # otherwise sleep and re-check.
+    # if we're in the (pre/post-roll widened) window, run a session
+    # bounded by the window close; otherwise sleep and re-check.
     while not shutdown_event.is_set():
-        if recorder_cfg.is_operating_hours():
-            window_left = seconds_until_window_close(recorder_cfg)
+        if rf_scan_in_window(recorder_cfg, args.pre_roll_min, args.post_roll_min):
+            window_left = seconds_until_rf_scan_close(recorder_cfg, args.post_roll_min)
             logger.info("rf_scan: window open, running session for %.0fs", window_left)
             sid = await _run_session(
                 db_path, backends,
