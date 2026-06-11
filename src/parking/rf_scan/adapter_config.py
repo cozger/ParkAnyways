@@ -52,9 +52,32 @@ class AdapterSpec:
             )
 
 
+@dataclass(frozen=True)
+class AdapterWifiSpec:
+    """One WiFi adapter (monitor-mode interface) as configured by the user."""
+
+    iface: str
+    id: str
+    role: Optional[str] = None
+    channels: tuple = (1, 6, 11)
+    dwell_ms: int = 250
+
+    def __post_init__(self) -> None:
+        if self.role not in VALID_ROLES:
+            raise ValueError(
+                f"wifi adapter {self.id!r}: role must be 'panel', 'omni', or null "
+                f"(got {self.role!r})"
+            )
+        if not self.channels:
+            raise ValueError(
+                f"wifi adapter {self.id!r}: channels must not be empty"
+            )
+
+
 @dataclass
 class AdapterConfig:
     adapters: List[AdapterSpec] = field(default_factory=list)
+    wifi_adapters: List[AdapterWifiSpec] = field(default_factory=list)
 
 
 def _parse_env_specs(raw: str) -> List[AdapterSpec]:
@@ -83,19 +106,26 @@ def _parse_env_specs(raw: str) -> List[AdapterSpec]:
     return specs
 
 
-def _parse_yaml(path: Path) -> List[AdapterSpec]:
+def _parse_yaml(path: Path) -> tuple:
+    """Return (ble_specs, wifi_specs) parsed from YAML."""
     import yaml  # local import keeps yaml an optional dep at module load
 
     raw = yaml.safe_load(path.read_text()) or {}
     raw_adapters = raw.get("adapters") or []
-    specs: List[AdapterSpec] = []
-    for entry in raw_adapters:
-        specs.append(AdapterSpec(
-            hci=entry.get("hci"),
-            id=entry["id"],
-            role=entry.get("role"),
-        ))
-    return specs
+    raw_wifi = raw.get("wifi") or []
+    specs: List[AdapterSpec] = [
+        AdapterSpec(hci=e.get("hci"), id=e["id"], role=e.get("role"))
+        for e in raw_adapters
+    ]
+    wifi_specs: List[AdapterWifiSpec] = [
+        AdapterWifiSpec(
+            iface=e["iface"], id=e["id"], role=e.get("role"),
+            channels=tuple(e.get("channels", (1, 6, 11))),
+            dwell_ms=int(e.get("dwell_ms", 250)),
+        )
+        for e in raw_wifi
+    ]
+    return specs, wifi_specs
 
 
 def load_adapter_config(path: Path) -> AdapterConfig:
@@ -107,10 +137,11 @@ def load_adapter_config(path: Path) -> AdapterConfig:
     """
     env = os.environ.get(ENV_VAR, "").strip()
     if env:
-        return AdapterConfig(adapters=_parse_env_specs(env))
+        return AdapterConfig(adapters=_parse_env_specs(env), wifi_adapters=[])
     if path.exists():
-        return AdapterConfig(adapters=_parse_yaml(path))
-    return AdapterConfig(adapters=[])
+        ble, wifi = _parse_yaml(path)
+        return AdapterConfig(adapters=ble, wifi_adapters=wifi)
+    return AdapterConfig(adapters=[], wifi_adapters=[])
 
 
 def build_backends(config: AdapterConfig) -> List[BleakBackend]:
@@ -131,4 +162,25 @@ def build_backends(config: AdapterConfig) -> List[BleakBackend]:
             adapter_role=spec.role,
         )
         for spec in config.adapters
+    ]
+
+
+def build_wifi_backends(config: AdapterConfig) -> list:
+    """Materialize one Mt7921WifiBackend per AdapterWifiSpec.
+
+    Imported lazily so the BLE-only path doesn't pay for scapy at import.
+    Returns an empty list when no WiFi adapters are configured.
+    """
+    if not config.wifi_adapters:
+        return []
+    from parking.rf_scan.backends.mt7921_wifi import Mt7921WifiBackend
+    return [
+        Mt7921WifiBackend(
+            iface=spec.iface,
+            adapter_id=spec.id,
+            adapter_role=spec.role,
+            channels=list(spec.channels),
+            dwell_ms=spec.dwell_ms,
+        )
+        for spec in config.wifi_adapters
     ]

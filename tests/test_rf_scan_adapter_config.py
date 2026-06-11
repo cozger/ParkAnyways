@@ -138,3 +138,68 @@ def test_invalid_role_rejected(tmp_path: Path) -> None:
     cfg.write_text("adapters: [{hci: hci0, id: x, role: bogus}]")
     with pytest.raises(ValueError, match="role"):
         load_adapter_config(cfg)
+
+
+from parking.rf_scan.adapter_config import (
+    AdapterWifiSpec,
+    build_wifi_backends,
+)
+from parking.rf_scan.backends.mt7921_wifi import Mt7921WifiBackend
+
+
+def test_yaml_with_wifi_entry(tmp_path: Path) -> None:
+    cfg = tmp_path / "rf_scan_adapters.yaml"
+    cfg.write_text(textwrap.dedent("""
+        adapters:
+          - hci: hci0
+            id: hci0-mt7921
+            role: omni
+        wifi:
+          - iface: wlp3s0
+            id: wlp3s0-mt7921
+            role: omni
+            channels: [1, 6, 11]
+            dwell_ms: 250
+    """).strip())
+    loaded = load_adapter_config(cfg)
+    assert len(loaded.wifi_adapters) == 1
+    assert loaded.wifi_adapters[0] == AdapterWifiSpec(
+        iface="wlp3s0", id="wlp3s0-mt7921", role="omni",
+        channels=(1, 6, 11), dwell_ms=250,
+    )
+
+
+def test_build_wifi_backends_materializes_class() -> None:
+    cfg = AdapterConfig(
+        adapters=[],
+        wifi_adapters=[
+            AdapterWifiSpec(
+                iface="wlp3s0", id="w0", role="omni",
+                channels=(1, 6, 11), dwell_ms=250,
+            ),
+        ],
+    )
+    backends = build_wifi_backends(cfg)
+    assert len(backends) == 1
+    assert isinstance(backends[0], Mt7921WifiBackend)
+    assert backends[0].iface == "wlp3s0"
+    assert backends[0].channels == [1, 6, 11]
+    assert backends[0].dwell_ms == 250
+    assert backends[0].adapter_role == "omni"
+
+
+def test_build_wifi_backends_empty_returns_empty_list() -> None:
+    cfg = AdapterConfig(adapters=[], wifi_adapters=[])
+    assert build_wifi_backends(cfg) == []
+
+
+def test_yaml_without_wifi_key_is_ok(tmp_path: Path) -> None:
+    cfg = tmp_path / "rf_scan_adapters.yaml"
+    cfg.write_text(textwrap.dedent("""
+        adapters:
+          - hci: hci0
+            id: hci0-mt7921
+            role: omni
+    """).strip())
+    loaded = load_adapter_config(cfg)
+    assert loaded.wifi_adapters == []
