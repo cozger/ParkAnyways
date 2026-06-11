@@ -34,6 +34,7 @@ requests
 # RF scan (BLE advertisement collection alongside camera)
 bleak
 pyyaml
+scapy
 
 # Testing
 pytest
