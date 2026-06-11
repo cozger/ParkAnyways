@@ -161,3 +161,88 @@ class TestParseProbeReq:
         rec = _parse_probe_req(pkt, "wlp3s0", "omni", 1)
         assert rec.ie_fingerprint is not None
         assert len(rec.ie_fingerprint) == 20
+
+
+import asyncio
+from unittest.mock import patch, MagicMock
+
+from parking.rf_scan.backends.mt7921_wifi import Mt7921WifiBackend
+
+
+class TestMt7921WifiBackendLifecycle:
+    @pytest.mark.asyncio
+    async def test_calls_helper_up_and_down(self):
+        """Backend invokes 'up' on start, 'down' on stop."""
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kw):
+            calls.append(list(args))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        be = Mt7921WifiBackend(
+            iface="wlp3s0", adapter_id="wlp3s0", adapter_role="omni",
+            channels=[1, 6, 11], dwell_ms=10,
+        )
+
+        stop = asyncio.Event()
+
+        async def stop_after_a_bit():
+            await asyncio.sleep(0.05)
+            stop.set()
+
+        with patch("parking.rf_scan.backends.mt7921_wifi.subprocess.run",
+                   side_effect=fake_run), \
+             patch.object(Mt7921WifiBackend, "_start_sniffer", lambda self: None), \
+             patch.object(Mt7921WifiBackend, "_stop_sniffer", lambda self: None):
+            asyncio.create_task(stop_after_a_bit())
+            async for _ in be.stream(stop):
+                pass
+
+        # Must have invoked helper 'up' first and 'down' last.
+        sudo_invocations = [c for c in calls if c[:2] == ["sudo", "-n"]]
+        assert any("up" in c for c in sudo_invocations), \
+            f"expected 'up' invocation; got {sudo_invocations}"
+        assert any("down" in c for c in sudo_invocations), \
+            f"expected 'down' invocation; got {sudo_invocations}"
+
+    @pytest.mark.asyncio
+    async def test_queue_drained_records_yielded(self):
+        """Records pushed to the queue from the sniffer callback are yielded."""
+        be = Mt7921WifiBackend(
+            iface="wlp3s0", adapter_id="wlp3s0", adapter_role="omni",
+            channels=[1], dwell_ms=10,
+        )
+
+        # Pre-load records so the stream yields them immediately.
+        rec_a = WifiRecord(
+            ts_ns=1, src_mac="aabbccddeeff", ssid="A", rssi=-50,
+            ie_fingerprint="x" * 20, channel=1, adapter_id="wlp3s0",
+            adapter_role="omni",
+        )
+        rec_b = WifiRecord(
+            ts_ns=2, src_mac="112233445566", ssid=None, rssi=-60,
+            ie_fingerprint="y" * 20, channel=1, adapter_id="wlp3s0",
+            adapter_role="omni",
+        )
+        await be._queue.put(rec_a)
+        await be._queue.put(rec_b)
+
+        stop = asyncio.Event()
+
+        async def stop_after_drain():
+            # Wait until both records are pulled, then stop.
+            while be._queue.qsize() > 0:
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.01)
+            stop.set()
+
+        seen = []
+        with patch("parking.rf_scan.backends.mt7921_wifi.subprocess.run",
+                   return_value=MagicMock(returncode=0)), \
+             patch.object(Mt7921WifiBackend, "_start_sniffer", lambda self: None), \
+             patch.object(Mt7921WifiBackend, "_stop_sniffer", lambda self: None):
+            asyncio.create_task(stop_after_drain())
+            async for rec in be.stream(stop):
+                seen.append(rec)
+
+        assert seen == [rec_a, rec_b]

@@ -143,3 +143,162 @@ def _parse_probe_req(
         adapter_id=adapter_id,
         adapter_role=adapter_role,
     )
+
+
+import asyncio
+import subprocess
+import time
+from typing import AsyncIterator, Sequence
+
+from parking.rf_scan.backends.base import WifiBackend
+
+HELPER = "/usr/local/bin/parking-wifi-monitor"
+
+
+class Mt7921WifiBackend(WifiBackend):
+    """One WiFi interface in monitor mode + channel hopper + probe sniffer.
+
+    Args:
+        iface: Linux netdev name (e.g. 'wlp3s0').
+        adapter_id: Stable label written into every WifiRecord.
+        adapter_role: 'panel'/'omni'/None — same semantics as the BLE side.
+        channels: list of 802.11 channel numbers to hop through.
+        dwell_ms: time per channel before hopping (typical 200–500 ms).
+        queue_max: backpressure ceiling — at steady state we drain
+            hundreds of probes/sec; 10k headroom covers multi-second
+            SQLite stalls without losing too many.
+    """
+
+    def __init__(
+        self,
+        iface: str,
+        adapter_id: str,
+        adapter_role: Optional[str] = None,
+        channels: Sequence[int] = (1, 6, 11),
+        dwell_ms: int = 250,
+        queue_max: int = 10_000,
+    ):
+        if not channels:
+            raise ValueError("channels must not be empty")
+        self.iface = iface
+        self.adapter_id = adapter_id
+        self.adapter_role = adapter_role
+        self.channels = list(channels)
+        self.dwell_ms = dwell_ms
+        self._queue: asyncio.Queue[WifiRecord] = asyncio.Queue(maxsize=queue_max)
+        self._sniffer = None  # populated by _start_sniffer
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    # ---- helper subprocess invocations ----
+
+    def _run_helper(self, *args: str) -> bool:
+        """Invoke parking-wifi-monitor with sudo -n. Return True on rc=0."""
+        try:
+            result = subprocess.run(
+                ["sudo", "-n", HELPER, *args],
+                timeout=5,
+                capture_output=True, text=True,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+            logger.error("wifi helper %s failed: %s", args, e)
+            return False
+        if result.returncode != 0:
+            logger.warning("wifi helper %s rc=%d: %s",
+                           args, result.returncode,
+                           (result.stderr or result.stdout).strip()[:200])
+            return False
+        return True
+
+    # ---- sniffer lifecycle (separated so tests can mock) ----
+
+    def _start_sniffer(self) -> None:
+        """Construct and start scapy AsyncSniffer on the monitor iface."""
+        from scapy.sendrecv import AsyncSniffer
+
+        self._sniffer = AsyncSniffer(
+            iface=self.iface,
+            monitor=False,  # helper already put us in monitor mode
+            filter="wlan type mgt subtype probe-req",
+            prn=self._on_packet,
+            store=False,
+        )
+        self._sniffer.start()
+
+    def _stop_sniffer(self) -> None:
+        if self._sniffer is not None:
+            try:
+                self._sniffer.stop()
+            except Exception as e:
+                logger.warning("sniffer.stop() raised: %s", e)
+            self._sniffer = None
+
+    # ---- the per-packet handler runs on scapy's sniffer thread ----
+
+    def _on_packet(self, pkt) -> None:
+        rec = _parse_probe_req(
+            pkt,
+            adapter_id=self.adapter_id,
+            adapter_role=self.adapter_role,
+            ts_ns=time.time_ns(),
+        )
+        if rec is None:
+            return
+        loop = self._loop
+        if loop is None:
+            return
+        # Hand off to the asyncio side. put_nowait may raise if full;
+        # call_soon_threadsafe schedules a thread-safe call there.
+        def _push():
+            try:
+                self._queue.put_nowait(rec)
+            except asyncio.QueueFull:
+                logger.debug("wifi queue full, dropping record")
+        loop.call_soon_threadsafe(_push)
+
+    # ---- channel hopper ----
+
+    async def _hop_channels(self, stop_event: asyncio.Event) -> None:
+        tick = 0
+        while not stop_event.is_set():
+            ch = _channel_for_tick(self.channels, tick)
+            self._run_helper("channel", self.iface, str(ch))
+            try:
+                await asyncio.wait_for(stop_event.wait(),
+                                       timeout=self.dwell_ms / 1000.0)
+            except asyncio.TimeoutError:
+                pass
+            tick += 1
+
+    # ---- public stream() ----
+
+    async def stream(self, stop_event: asyncio.Event) -> AsyncIterator[WifiRecord]:
+        self._loop = asyncio.get_running_loop()
+        if not self._run_helper("up", self.iface):
+            raise RuntimeError(
+                f"failed to put {self.iface} into monitor mode; "
+                "check that parking-wifi-monitor is installed and sudoers-allowed"
+            )
+        hopper_task = asyncio.create_task(self._hop_channels(stop_event))
+        try:
+            self._start_sniffer()
+            logger.info(
+                "Mt7921WifiBackend started: iface=%s id=%s role=%s channels=%s",
+                self.iface, self.adapter_id, self.adapter_role, self.channels,
+            )
+            while not stop_event.is_set():
+                try:
+                    rec = await asyncio.wait_for(self._queue.get(), timeout=0.5)
+                    yield rec
+                except asyncio.TimeoutError:
+                    continue
+            while not self._queue.empty():
+                yield self._queue.get_nowait()
+        finally:
+            hopper_task.cancel()
+            try:
+                await hopper_task
+            except asyncio.CancelledError:
+                pass
+            self._stop_sniffer()
+            self._run_helper("down", self.iface)
+            self._loop = None
