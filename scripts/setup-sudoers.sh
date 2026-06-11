@@ -39,6 +39,39 @@ udevadm control --reload-rules
 udevadm trigger --action=add --subsystem-match=usb
 echo "udev rules reloaded"
 
+# Install the wifi-monitor helper (rf_scan WiFi probe-request backend).
+WIFI_SRC="$SCRIPT_DIR/parking-wifi-monitor"
+WIFI_DEST="/usr/local/bin/parking-wifi-monitor"
+if [ ! -f "$WIFI_SRC" ]; then
+    echo "Error: $WIFI_SRC not found." >&2
+    exit 1
+fi
+install -o root -g root -m 0755 "$WIFI_SRC" "$WIFI_DEST"
+echo "Installed: $WIFI_DEST"
+
+# Install the NetworkManager drop-in with the live MAC of the configured
+# wifi interface. The interface name is read from the rf_scan adapter
+# YAML's first wifi entry; if there's no wifi entry, skip the drop-in.
+NM_SRC="$SCRIPT_DIR/parking-wifi-unmanaged.conf"
+NM_DEST="/etc/NetworkManager/conf.d/parking-wifi.conf"
+WIFI_IFACE=$(awk '/^wifi:/{f=1;next} f && /iface:/ {print $3; exit}' \
+                "$SCRIPT_DIR/../config/rf_scan_adapters.yaml" 2>/dev/null || true)
+if [ -n "$WIFI_IFACE" ] && [ -f "$NM_SRC" ]; then
+    WIFI_MAC=$(cat "/sys/class/net/${WIFI_IFACE}/address" 2>/dev/null || true)
+    if [ -n "$WIFI_MAC" ]; then
+        TMPNM=$(mktemp /tmp/parking-wifi-unmanaged.XXXXXX.conf)
+        sed "s/__WIFI_MAC__/${WIFI_MAC}/" "$NM_SRC" > "$TMPNM"
+        install -o root -g root -m 0644 "$TMPNM" "$NM_DEST"
+        rm -f "$TMPNM"
+        echo "Installed: $NM_DEST (iface=$WIFI_IFACE mac=$WIFI_MAC)"
+        systemctl reload NetworkManager 2>/dev/null || true
+    else
+        echo "WARN: cannot read /sys/class/net/${WIFI_IFACE}/address; NM drop-in skipped"
+    fi
+else
+    echo "INFO: no wifi adapter in rf_scan_adapters.yaml; NM drop-in skipped"
+fi
+
 # Sudoers rule — keep both the systemctl operations (used by morning health
 # check) and the recovery helper. Use visudo -cf for syntax validation
 # before atomic install.
@@ -49,6 +82,7 @@ can ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart parking-recorder.service
 can ALL=(ALL) NOPASSWD: /usr/bin/systemctl status parking-recorder
 can ALL=(ALL) NOPASSWD: /usr/bin/systemctl status parking-recorder.service
 can ALL=(ALL) NOPASSWD: $DEST
+can ALL=(ALL) NOPASSWD: $WIFI_DEST
 EOF
 chmod 0440 "$TMP"
 
