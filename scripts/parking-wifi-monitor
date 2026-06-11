@@ -1,0 +1,64 @@
+#!/bin/bash
+# Privileged WiFi monitor-mode operations for the rf_scan backend.
+#
+# Installed at /usr/local/bin/parking-wifi-monitor. Invoked via NOPASSWD
+# sudo by the parking.rf_scan.backends.mt7921_wifi backend to:
+#   - put the interface into monitor mode at session start
+#   - change channel on every hopper tick
+#   - return the interface to managed mode at session end
+#   - report info for the morning-verify script
+
+set -euo pipefail
+
+# Channels we permit. 2.4 GHz (1-14) plus the 5 GHz channels mentioned in
+# the design's "later" set so the YAML can grow without a script change.
+PERMITTED_2G="1 2 3 4 5 6 7 8 9 10 11 12 13 14"
+PERMITTED_5G="36 40 44 48 52 56 60 64 100 104 108 112 116 120 124 128 132 136 140 144 149 153 157 161 165"
+
+method="${1:-}"
+iface="${2:-}"
+
+usage() {
+    echo "Usage: $0 {up|down|channel N|info} <iface>" >&2
+    exit 1
+}
+
+[ -z "$method" ] && usage
+[ -z "$iface" ] && usage
+
+case "$method" in
+    up)
+        ip link set "$iface" down
+        iw "$iface" set type monitor
+        ip link set "$iface" up
+        echo "up $iface OK"
+        ;;
+    down)
+        ip link set "$iface" down
+        iw "$iface" set type managed
+        ip link set "$iface" up
+        echo "down $iface OK"
+        ;;
+    channel)
+        ch="${3:-}"
+        [ -z "$ch" ] && { echo "channel requires N" >&2; exit 1; }
+        ok=0
+        for c in $PERMITTED_2G $PERMITTED_5G; do
+            if [ "$ch" = "$c" ]; then ok=1; break; fi
+        done
+        if [ "$ok" != "1" ]; then
+            echo "channel $ch not in permitted set" >&2
+            exit 2
+        fi
+        iw "$iface" set channel "$ch"
+        echo "channel $iface $ch OK"
+        ;;
+    info)
+        echo "iface=$iface"
+        ip -br link show "$iface" || true
+        iw "$iface" info 2>/dev/null || true
+        ;;
+    *)
+        usage
+        ;;
+esac
