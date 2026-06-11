@@ -65,3 +65,99 @@ class TestIeFingerprint:
         a = _ie_fingerprint({1: b"\x82\x84"})
         b = _ie_fingerprint({1: b"\x82\x84", 50: b""})
         assert a == b
+
+
+import time
+
+from scapy.layers.dot11 import (
+    Dot11,
+    Dot11Elt,
+    Dot11ProbeReq,
+    RadioTap,
+)
+
+from parking.rf_scan.backends.mt7921_wifi import _parse_probe_req
+from parking.rf_scan.storage import WifiRecord
+
+
+def _make_probe_req(
+    src_mac: str = "11:22:33:44:55:66",
+    ssid: bytes = b"TestSSID",
+    rssi: int = -55,
+    freq_mhz: int = 2437,  # channel 6
+    add_rates: bool = True,
+):
+    """Build a fully-formed scapy Dot11 probe-request frame.
+
+    Scapy ignores ``dBm_AntSignal`` / ``ChannelFrequency`` kwargs unless
+    the RadioTap ``present`` bitmask includes those fields, so we set
+    it explicitly.
+    """
+    pkt = (
+        RadioTap(present="Channel+dBm_AntSignal",
+                 ChannelFrequency=freq_mhz, ChannelFlags=0,
+                 dBm_AntSignal=rssi)
+        / Dot11(
+            type=0, subtype=4,
+            addr1="ff:ff:ff:ff:ff:ff",
+            addr2=src_mac,
+            addr3="ff:ff:ff:ff:ff:ff",
+        )
+        / Dot11ProbeReq()
+        / Dot11Elt(ID=0, info=ssid)
+    )
+    if add_rates:
+        pkt = pkt / Dot11Elt(ID=1, info=b"\x82\x84\x8b\x96")
+    return pkt
+
+
+class TestParseProbeReq:
+    def test_extracts_basic_fields(self):
+        pkt = _make_probe_req(src_mac="AA:BB:CC:DD:EE:FF", ssid=b"MyNet", rssi=-42)
+        rec = _parse_probe_req(
+            pkt, adapter_id="wlp3s0", adapter_role="omni", ts_ns=12345,
+        )
+        assert rec is not None
+        assert rec.src_mac == "aabbccddeeff"
+        assert rec.ssid == "MyNet"
+        assert rec.rssi == -42
+        assert rec.ts_ns == 12345
+        assert rec.adapter_id == "wlp3s0"
+        assert rec.adapter_role == "omni"
+
+    def test_wildcard_probe_ssid_none(self):
+        pkt = _make_probe_req(ssid=b"")
+        rec = _parse_probe_req(pkt, "wlp3s0", "omni", 1)
+        assert rec is not None
+        assert rec.ssid is None
+
+    def test_missing_rssi_returns_none(self):
+        # Build a packet WITHOUT RadioTap dBm_AntSignal — should drop.
+        pkt = (
+            RadioTap()  # no dBm_AntSignal
+            / Dot11(type=0, subtype=4, addr1="ff:ff:ff:ff:ff:ff",
+                    addr2="11:22:33:44:55:66", addr3="ff:ff:ff:ff:ff:ff")
+            / Dot11ProbeReq()
+            / Dot11Elt(ID=0, info=b"X")
+        )
+        # scapy may default dBm_AntSignal to 0 — explicit None check
+        if pkt[RadioTap].dBm_AntSignal is not None:
+            pytest.skip("scapy version supplies a default dBm_AntSignal")
+        assert _parse_probe_req(pkt, "wlp3s0", "omni", 1) is None
+
+    def test_channel_inferred_from_frequency(self):
+        pkt = _make_probe_req(freq_mhz=2412)  # channel 1
+        rec = _parse_probe_req(pkt, "wlp3s0", "omni", 1)
+        assert rec is not None
+        assert rec.channel == 1
+
+    def test_channel_inferred_for_channel_11(self):
+        pkt = _make_probe_req(freq_mhz=2462)
+        rec = _parse_probe_req(pkt, "wlp3s0", "omni", 1)
+        assert rec.channel == 11
+
+    def test_fingerprint_present(self):
+        pkt = _make_probe_req()
+        rec = _parse_probe_req(pkt, "wlp3s0", "omni", 1)
+        assert rec.ie_fingerprint is not None
+        assert len(rec.ie_fingerprint) == 20

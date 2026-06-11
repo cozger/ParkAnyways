@@ -55,3 +55,91 @@ def _ie_fingerprint(ies: Mapping[int, bytes]) -> str:
         h.update(bytes([ie_id, len(payload)]))
         h.update(payload)
     return h.hexdigest()[:20]
+
+
+import logging
+from typing import Optional
+
+from parking.rf_scan.storage import WifiRecord
+
+logger = logging.getLogger(__name__)
+
+
+def _freq_to_channel(freq_mhz: int) -> Optional[int]:
+    """Convert RadioTap channel frequency (MHz) to 802.11 channel number.
+
+    Supports 2.4 GHz (1..13) and the 5 GHz channels we care about. Returns
+    None on unknown frequencies — we then drop the record rather than
+    invent a channel value.
+    """
+    if 2412 <= freq_mhz <= 2472:
+        return (freq_mhz - 2412) // 5 + 1
+    if freq_mhz == 2484:
+        return 14
+    if 5170 <= freq_mhz <= 5825:
+        return (freq_mhz - 5000) // 5
+    return None
+
+
+def _collect_ies(pkt) -> dict[int, bytes]:
+    """Walk the Dot11Elt chain and return {element_id: payload_bytes}.
+
+    Later elements with the same ID win; in practice probe requests
+    don't repeat element IDs.
+    """
+    from scapy.layers.dot11 import Dot11Elt
+    ies: dict[int, bytes] = {}
+    elt = pkt.getlayer(Dot11Elt)
+    while elt is not None:
+        ies[int(elt.ID)] = bytes(elt.info)
+        elt = elt.payload.getlayer(Dot11Elt)
+    return ies
+
+
+def _parse_probe_req(
+    pkt,
+    adapter_id: str,
+    adapter_role: Optional[str],
+    ts_ns: int,
+) -> Optional[WifiRecord]:
+    """Convert one scapy Dot11 probe-request packet to a WifiRecord.
+
+    Returns None if the packet is missing critical fields (no source MAC,
+    no RSSI, unknown channel frequency). Logging is deliberately quiet
+    here — we expect occasional drops at the radio layer and don't want
+    the log to flood.
+    """
+    from scapy.layers.dot11 import Dot11, RadioTap
+
+    if not pkt.haslayer(Dot11) or not pkt.haslayer(RadioTap):
+        return None
+
+    src = pkt[Dot11].addr2
+    if not src:
+        return None
+
+    rt = pkt[RadioTap]
+    rssi = getattr(rt, "dBm_AntSignal", None)
+    if rssi is None:
+        return None
+    rssi = int(rssi)
+
+    freq = getattr(rt, "ChannelFrequency", None)
+    channel = _freq_to_channel(int(freq)) if freq is not None else None
+    if channel is None:
+        return None
+
+    ies = _collect_ies(pkt)
+    ssid_bytes = ies.get(0, b"")
+    ssid = ssid_bytes.decode("utf-8", errors="replace") if ssid_bytes else None
+
+    return WifiRecord(
+        ts_ns=ts_ns,
+        src_mac=_normalize_mac(src),
+        ssid=ssid,
+        rssi=rssi,
+        ie_fingerprint=_ie_fingerprint(ies),
+        channel=channel,
+        adapter_id=adapter_id,
+        adapter_role=adapter_role,
+    )
