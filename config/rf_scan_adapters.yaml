@@ -26,3 +26,25 @@ adapters:
   - hci: hci0
     id: hci0-internal-mt7921
     role: omni
+
+# WiFi adapter for probe-request capture. The MT7921's WiFi half is
+# permanently in monitor mode here (host internet is on eno1 Ethernet,
+# wlp3s0 is otherwise idle). NetworkManager is told to leave the
+# interface alone via /etc/NetworkManager/conf.d/parking-wifi.conf,
+# installed by scripts/setup-sudoers.sh.
+#
+# Fields:
+#   iface     Linux netdev name (e.g. wlp3s0)
+#   id        Stable label written into every wifi_probes row
+#   role      'panel', 'omni', or null — same semantics as BLE
+#   channels  List of 802.11 channels to hop through. Default 2.4 GHz
+#             only [1, 6, 11]; add 5 GHz channels (36, 44, 149, 157)
+#             later if you need to fingerprint enterprise SSIDs.
+#   dwell_ms  Time per channel before hopping. 250 ms = 750 ms full cycle.
+
+wifi:
+  - iface: wlp3s0
+    id: wlp3s0-internal-mt7921
+    role: omni
+    channels: [1, 6, 11]
+    dwell_ms: 250
