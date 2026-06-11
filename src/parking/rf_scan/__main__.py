@@ -26,7 +26,11 @@ from pathlib import Path
 
 from parking.config import Config
 from parking.rf_scan import Scanner
-from parking.rf_scan.adapter_config import build_backends, load_adapter_config
+from parking.rf_scan.adapter_config import (
+    build_backends,
+    build_wifi_backends,
+    load_adapter_config,
+)
 from parking.rf_scan.scanner import ScannerConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -132,6 +136,7 @@ def _resolve_db_path(arg_db: Path | None) -> Path:
 async def _run_session(
     db_path: Path,
     backends,
+    wifi_backends,
     duration_s: float | None,
     notes: str,
     shutdown_event: asyncio.Event,
@@ -140,6 +145,7 @@ async def _run_session(
     scanner = Scanner(
         ScannerConfig(db_path=db_path, duration_s=duration_s, notes=notes),
         backends,
+        wifi_backends=wifi_backends,
     )
     run_task = asyncio.create_task(scanner.run())
     shutdown_task = asyncio.create_task(shutdown_event.wait())
@@ -166,12 +172,17 @@ async def _amain(argv: list[str] | None = None) -> int:
 
     adapter_cfg = load_adapter_config(args.config)
     backends = build_backends(adapter_cfg)
+    wifi_backends = build_wifi_backends(adapter_cfg)
     db_path = _resolve_db_path(args.db)
     recorder_cfg = Config()  # picks up operating_*_hour, operating_days from env/defaults
 
     descs = ", ".join(
         f"{b.adapter_id}/{b.adapter_role or 'untagged'}" for b in backends
     )
+    wifi_descs = ", ".join(
+        f"{b.adapter_id}/{b.adapter_role or 'untagged'}/{b.iface}"
+        for b in wifi_backends
+    ) or "(none)"
     if args.ignore_operating_hours:
         mode = "24/7"
     else:
@@ -184,8 +195,11 @@ async def _amain(argv: list[str] | None = None) -> int:
                 f"{end_total // 60:02d}:{end_total % 60:02d} "
                 f"on days {sorted(recorder_cfg.operating_days)}, "
                 f"pre={args.pre_roll_min}m post={args.post_roll_min}m]")
-    logger.info("rf_scan: db=%s adapters=[%s] mode=%s duration=%s",
-                db_path, descs, mode, args.duration or "until window close")
+    logger.info(
+        "rf_scan: db=%s ble=[%s] wifi=[%s] mode=%s duration=%s",
+        db_path, descs, wifi_descs, mode,
+        args.duration or "until window close",
+    )
 
     # Wire SIGTERM/SIGINT to a shutdown event consumed by the outer loop
     # AND by any in-flight session. This guarantees graceful close even
@@ -206,8 +220,8 @@ async def _amain(argv: list[str] | None = None) -> int:
     # Mode A: explicit --duration or --ignore-operating-hours → single
     # session, original behavior. Useful for smoke tests and surveys.
     if args.ignore_operating_hours or args.duration is not None:
-        sid = await _run_session(db_path, backends, args.duration, args.notes,
-                                 shutdown_event)
+        sid = await _run_session(db_path, backends, wifi_backends,
+                                 args.duration, args.notes, shutdown_event)
         if sid is None:
             logger.info("rf_scan cancelled before session completed")
         else:
@@ -222,7 +236,7 @@ async def _amain(argv: list[str] | None = None) -> int:
             window_left = seconds_until_rf_scan_close(recorder_cfg, args.post_roll_min)
             logger.info("rf_scan: window open, running session for %.0fs", window_left)
             sid = await _run_session(
-                db_path, backends,
+                db_path, backends, wifi_backends,
                 duration_s=window_left,
                 notes=f"{args.notes} (operating-hours session)",
                 shutdown_event=shutdown_event,
